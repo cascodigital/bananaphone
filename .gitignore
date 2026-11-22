@@ -8,3 +8,7 @@ install_windows_private.ps1
 chaves.txt
 *.bak
 *.bak-*
+
+# Internal AI handoff notes (local only, not published)
+docs/AI_HANDOFF.md
+docs/screenshots/demo.gif

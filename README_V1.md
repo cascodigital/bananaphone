@@ -63,8 +63,10 @@ On Linux, the saved default lives in `~/.config/bananafone/settings.json`.
 `API` mode uses the OpenAI transcription API. The app looks for the key in this order:
 
 1. the `OPENAI_API_KEY` environment variable
-2. the file set in `BANANAFONE_OPENAI_KEY_FILE`
-3. local fallbacks: `~/ai/config/ai-keys.md`, then `~/.config/bananafone/ai-keys.md`
+2. the file set in `BANANAFONE_OPENAI_KEY_FILE` (for example
+   `BANANAFONE_OPENAI_KEY_FILE=/path/to/keys.md`); when it is unset, a built-in
+   default path is checked
+3. `~/.config/bananafone/ai-keys.md`
 
 To change the `API` mode model, set `BANANAFONE_OPENAI_MODEL`.
 The current default is `gpt-4o-mini-transcribe`.
