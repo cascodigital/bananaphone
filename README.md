@@ -201,6 +201,13 @@ per-version downloads are on the [Releases page](https://github.com/cascodigital
 - Offline quality depends on the local model; the 7B model runs on CPU, the 14B model needs a GPU for usable speed.
 - API keys are stored in plain text in the local settings file.
 
+## Support
+
+BananaPhone is free and MIT-licensed, and always will be. If it saved you a few tickets' worth of typing, you can buy me a coffee —
+entirely optional, nothing is gated.
+
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/cascodigital)
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
