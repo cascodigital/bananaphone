@@ -33,7 +33,7 @@ except Exception:
     pynput_keyboard = None
 
 APP_NAME = "BananaPhone"
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.0.1"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 # --- Self-update (GitHub Releases) -----------------------------------------
@@ -121,11 +121,12 @@ CONFIG_DIR = os.path.expanduser("~/.config/bananafone")
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings_v2.json")
 JIRA_HISTORY_FILE = os.path.join(CONFIG_DIR, "jira_history.json")
 COMMAND_FILE = os.path.join(CONFIG_DIR, "command.json")
-# Last few dictations (WAV + raw transcript), local only. Speech-to-text errors
-# cannot be fixed by guessing: this is what lets a mis-heard dictation be
-# replayed against another engine. BANANAPHONE_KEEP_CLIPS=0 turns it off.
+# Optional clip log (WAV + raw transcript), local only. Off by default: it keeps
+# the user's voice on disk. Set BANANAPHONE_KEEP_CLIPS=N to keep the last N when
+# chasing transcription errors, so a mis-heard dictation can be replayed against
+# another engine.
 CLIPS_DIR = os.path.join(LOG_DIR, "clips")
-CLIPS_KEEP = int(os.environ.get("BANANAPHONE_KEEP_CLIPS", "30"))
+CLIPS_KEEP = int(os.environ.get("BANANAPHONE_KEEP_CLIPS", "0"))
 # Coach profile: the running tally of which mistakes he actually repeats. This is
 # the point of the feature — a single tip is noise, the same tip for the 12th time
 # is a curriculum.

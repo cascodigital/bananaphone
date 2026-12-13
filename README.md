@@ -149,7 +149,7 @@ and logs in `~/.local/state/bananafone/bananaphone.log`.
 | `BANANAFONE_MAX_RECORDING_SECONDS` | No | `600` | Maximum length of one recording |
 | `BANANAFONE_MIC_STALL_SECONDS` | No | `3` | Stop if the input device stops delivering audio |
 | `BANANAPHONE_FORCE_PYNPUT` | No | unset | Force the `pynput` global hotkey listener on Wayland |
-| `BANANAPHONE_KEEP_CLIPS` | No | `30` | Keep the last N recordings (WAV + JSON with what each engine returned) in `~/.local/state/bananafone/clips` for checking transcription quality; `0` turns it off. Clips never leave the machine |
+| `BANANAPHONE_KEEP_CLIPS` | No | `0` (off) | Keep the last N recordings (WAV + JSON with what each engine returned) in `~/.local/state/bananafone/clips` to check transcription errors against the real audio. Clips never leave the machine |
 | `BANANAPHONE_DEVTOOLS` | No | unset | `1` opens the web view's developer tools |
 | `BANANAPHONE_GITHUB_REPO` | No | `cascodigital/bananaphone` | Repository checked for updates |
 
@@ -209,7 +209,7 @@ The explanation is written in the speaker's first language (here: "*Pulso* in Po
 *wrist* in English."). `[4x]` is how often that category appeared in the last 30 corrections. The
 coach result arrives after the text is already copied.
 
-Release notes: [4.0.0](RELEASE_NOTES_4.0.0.md), [3.0.0](RELEASE_NOTES_3.0.0.md);
+Release notes: [4.0.1](RELEASE_NOTES_4.0.1.md), [4.0.0](RELEASE_NOTES_4.0.0.md), [3.0.0](RELEASE_NOTES_3.0.0.md);
 fixes in 3.0.1 to 3.0.4, open issues and plans are tracked in [FUTURE_RELEASES.md](FUTURE_RELEASES.md);
 per-version downloads are on the [Releases page](https://github.com/cascodigital/bananaphone/releases).
 

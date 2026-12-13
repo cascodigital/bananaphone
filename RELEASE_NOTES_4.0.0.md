@@ -67,10 +67,10 @@ The Gemini text model (translation, coach, Jira) is unchanged: `gemini-2.5-flash
 - **Vocabulary** (Settings): comma-separated names and jargon sent with every cloud
   transcription. The Gemini prompt also tells the model the speaker may mix languages and
   to keep each word in the language it was spoken.
-- **Clip log**: the last 30 recordings are kept locally in
-  `~/.local/state/bananafone/clips` (WAV + JSON with engine, model, time and both texts) so
-  transcription problems can be checked against the real audio. `BANANAPHONE_KEEP_CLIPS=0`
-  turns it off. Nothing is uploaded.
+- **Clip log** (off by default since 4.0.1): `BANANAPHONE_KEEP_CLIPS=30` keeps the last 30
+  recordings locally in `~/.local/state/bananafone/clips` (WAV + JSON with engine, model,
+  time and both texts) so transcription problems can be checked against the real audio.
+  Nothing is uploaded.
 - `BANANAPHONE_DEVTOOLS=1` opens the web view's developer tools.
 
 ## Upgrading
