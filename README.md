@@ -86,6 +86,7 @@ audio or ticket text leaves the machine.
 
 Prebuilt Windows installers, portable zips and a Linux AppImage are published on the
 [Releases page](https://github.com/cascodigital/bananaphone/releases/latest), each with a `.sha256` checksum.
+The AppImage uses the system's WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` / `gir1.2-webkit2-4.1` on Debian and Ubuntu, `webkit2gtk4.1` on Fedora, `webkit2gtk-4.1` on Arch), which most GNOME desktops already have.
 
 From source on Linux:
 

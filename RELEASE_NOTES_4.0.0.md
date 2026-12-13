@@ -90,3 +90,4 @@ The Gemini text model (translation, coach, Jira) is unchanged: `gemini-2.5-flash
   the same code and CI, but has had less real-world use. Please open an issue if
   anything looks off.
 - On Linux the hotkey still needs the GNOME shortcut that `install.sh` creates.
+- The AppImage draws its window with the system's WebKitGTK 4.1 (`gir1.2-webkit2-4.1` on Debian/Ubuntu); install it if the app does not open.

@@ -128,6 +128,22 @@ jobs:
         run: |
           mkdir -p AppDir/usr/bin
           cp -r dist/BananaPhone/* AppDir/usr/bin/
+          # The window is the host's WebKitGTK. Bundled GTK/GLib/libstdc++/ICU from
+          # ubuntu-22.04 shadow the host's newer copies (LD_LIBRARY_PATH is inherited
+          # by WebKitWebProcess) and the app dies at import or with an EGL abort.
+          # Keep only Python, audio, OpenSSL and the hash-named wheel libs; the rest
+          # (and the bundled typelibs) come from the host.
+          cd AppDir/usr/bin/_internal
+          rm -rf gi_typelibs
+          for f in lib*.so*; do
+            [ -L "$f" ] && continue
+            case "$f" in
+              libpython*|libportaudio*|libasound*|libjack*|libssl*|libcrypto*) ;;
+              *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+              *) rm -f "$f" ;;
+            esac
+          done
+          cd "$GITHUB_WORKSPACE"
           cp packaging/bananaphone.desktop AppDir/
           cp assets/bananaphone-256.png AppDir/bananaphone.png
           cat > AppDir/AppRun <<'EOF'
