@@ -180,7 +180,7 @@ if ($LASTEXITCODE -ne 0) {
 
 # --- sanity check ----------------------------------------------------------
 Write-Host "Verifying imports..."
-& $Python -c "import tkinter, customtkinter, numpy, speech_recognition, pyaudio; from faster_whisper import WhisperModel; print('All imports OK')"
+& $Python -c "import webview, numpy, speech_recognition, pyaudio; from faster_whisper import WhisperModel; print('All imports OK')"
 if ($LASTEXITCODE -ne 0) { throw "Import check failed - the install is incomplete, see the traceback above." }
 
 # --- optional OpenAI key ---------------------------------------------------

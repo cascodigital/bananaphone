@@ -11,9 +11,7 @@ import threading
 import time
 import unicodedata
 import sys
-import tkinter as tk
 import webbrowser
-from tkinter import messagebox
 import traceback
 import audioop
 import json
@@ -24,7 +22,7 @@ import wave
 from datetime import datetime
 from io import BytesIO
 
-import customtkinter as ctk
+import webview
 import numpy as np
 import speech_recognition as sr
 from faster_whisper import WhisperModel
@@ -35,7 +33,7 @@ except Exception:
     pynput_keyboard = None
 
 APP_NAME = "BananaPhone"
-APP_VERSION = "3.0.4"
+APP_VERSION = "4.0.0"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 # --- Self-update (GitHub Releases) -----------------------------------------
@@ -123,6 +121,11 @@ CONFIG_DIR = os.path.expanduser("~/.config/bananafone")
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings_v2.json")
 JIRA_HISTORY_FILE = os.path.join(CONFIG_DIR, "jira_history.json")
 COMMAND_FILE = os.path.join(CONFIG_DIR, "command.json")
+# Last few dictations (WAV + raw transcript), local only. Speech-to-text errors
+# cannot be fixed by guessing: this is what lets a mis-heard dictation be
+# replayed against another engine. BANANAPHONE_KEEP_CLIPS=0 turns it off.
+CLIPS_DIR = os.path.join(LOG_DIR, "clips")
+CLIPS_KEEP = int(os.environ.get("BANANAPHONE_KEEP_CLIPS", "30"))
 # Coach profile: the running tally of which mistakes he actually repeats. This is
 # the point of the feature — a single tip is noise, the same tip for the 12th time
 # is a curriculum.
@@ -166,7 +169,10 @@ DEFAULT_GEMINI_TEXT_MODEL = os.environ.get("BANANAFONE_GEMINI_TEXT_MODEL", "gemi
 # equivalent, so its path is native generateContent with the WAV inline.
 # Local providers (Ollama/custom) have no cloud STT, so API-mode speech falls
 # back to OpenAI, the historical default.
-DEFAULT_GEMINI_SPEECH_MODEL = os.environ.get("BANANAFONE_GEMINI_MODEL", "gemini-2.5-flash")
+# 4.0: 3.1 Flash-Lite replaced 2.5 Flash for speech. Same ~2 s latency, and on
+# his own mixed PT/EN dictations (2026-12-13 bench) it fixed the misheard words
+# 2.5 Flash kept producing ("editando" for "ditando", "Cloud Code" for "Claude Code").
+DEFAULT_GEMINI_SPEECH_MODEL = os.environ.get("BANANAFONE_GEMINI_MODEL", "gemini-3.1-flash-lite")
 GEMINI_GENERATE_URL = os.environ.get(
     "BANANAFONE_GEMINI_GENERATE_URL",
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -533,6 +539,15 @@ COLOR_INFO = "#60A5FA"
 COLOR_WARN = "#FBBF24"
 COLOR_ERROR = "#F87171"
 
+COLOR_TONES = {
+    COLOR_OK: "ok",
+    COLOR_INFO: "info",
+    COLOR_WARN: "warn",
+    COLOR_ERROR: "error",
+    COLOR_TITLE: "plain",
+    COLOR_MUTED: "muted",
+}
+
 # Accent set for the main talk button
 TALK_IDLE = "#F59E0B"
 TALK_IDLE_HOVER = "#FBBF24"
@@ -640,17 +655,195 @@ log_fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
 os.dup2(log_fd, 2)
 
 
+PROVIDER_HINTS = {
+    "openai": (
+        "OpenAI (cloud): translation, Jira and Dictate transcription all run on OpenAI's "
+        "API. Needs the OpenAI API key above. Fastest and highest fidelity, but audio and "
+        "ticket text leave this machine."
+    ),
+    "gemini": (
+        "Gemini (cloud / Google): translation and Jira run on Google's Gemini, and Dictate "
+        "transcription also goes to Gemini. Needs the Gemini API key above. Audio and "
+        "ticket text leave this machine."
+    ),
+    "ollama": (
+        "Ollama (local): pick the model above, then click Download offline models. This "
+        "downloads BOTH the local Whisper speech model and the Ollama LLM, so the whole "
+        "flow runs with zero cloud calls. If Ollama isn't installed, the app offers to "
+        "install it for you (you approve a system prompt), starts it, then pulls the model. "
+        "No API key; the LLM is freed from RAM after each call. Dictate and Jira both use "
+        "local Whisper — offline is offline. Ollama can run on this machine or a server "
+        "(set the Server URL)."
+    ),
+    "custom": (
+        "Custom (OpenAI-compatible): point Model + Server URL at any OpenAI-compatible "
+        "endpoint (LM Studio, llama.cpp, a remote vLLM). Speech uses local Whisper, so "
+        "audio stays on this machine — click Download offline models to fetch the Whisper "
+        "model (the text LLM lives on your endpoint). A cloud endpoint may still need an "
+        "API key for the text model."
+    ),
+}
+
+
+UI_DIR = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "ui")
+ASSET_DIR = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "assets")
+
+
+class UiLoop:
+    """The single thread every UI-facing method runs on.
+
+    The Tk app relied on Tk's main loop to serialize everything that touched
+    state: worker threads only ever handed results back through root.after().
+    This is that same contract without Tk -- one thread, a timer heap, FIFO for
+    equal deadlines -- so none of the logic below had to learn about locking.
+    """
+
+    def __init__(self, on_error):
+        import heapq
+        self._heapq = heapq
+        self._heap = []
+        self._seq = 0
+        self._cv = threading.Condition()
+        self._on_error = on_error
+        self.thread = threading.Thread(target=self._run, name="ui-loop", daemon=True)
+        self.thread.start()
+
+    def after(self, ms, fn, *args):
+        with self._cv:
+            self._seq += 1
+            self._heapq.heappush(self._heap, (time.monotonic() + ms / 1000.0, self._seq, fn, args))
+            self._cv.notify()
+
+    def _run(self):
+        while True:
+            with self._cv:
+                while not self._heap:
+                    self._cv.wait()
+                due, _seq, fn, args = self._heap[0]
+                wait = due - time.monotonic()
+                if wait > 0:
+                    self._cv.wait(timeout=wait)
+                    continue
+                self._heapq.heappop(self._heap)
+            try:
+                fn(*args)
+            except Exception:
+                self._on_error(f"ui-loop callback {getattr(fn, '__name__', fn)} failed")
+
+
+class UiPusher:
+    """Ships state patches to the page without ever blocking the UI loop.
+
+    run_js waits for the web view; doing that on the loop thread would make a
+    slow page stall transcription callbacks. Patches queue here and are merged,
+    so a burst of status updates costs one round trip.
+    """
+
+    def __init__(self, on_error):
+        self.window = None
+        self._pending = {}
+        self._cv = threading.Condition()
+        self._on_error = on_error
+        threading.Thread(target=self._run, name="ui-push", daemon=True).start()
+
+    def push(self, patch):
+        with self._cv:
+            for key, value in patch.items():
+                if key == "texts" and isinstance(value, dict):
+                    self._pending.setdefault("texts", {}).update(value)
+                elif key == "edit_reset":
+                    merged = set(self._pending.get("edit_reset", [])) | set(value)
+                    self._pending["edit_reset"] = sorted(merged)
+                else:
+                    self._pending[key] = value
+            self._cv.notify()
+
+    def _run(self):
+        while True:
+            with self._cv:
+                while not self._pending or self.window is None:
+                    self._cv.wait(timeout=0.5)
+                patch, self._pending = self._pending, {}
+            try:
+                # ASCII on purpose: pywebview's GTK backend passes len(str) as the
+                # script byte length, so any non-ASCII char (·, →, accents)
+                # truncates the script and WebKit throws a SyntaxError.
+                self.window.run_js("window.bp && window.bp.apply(" + json.dumps(patch) + ")")
+            except Exception:
+                self._on_error("ui push failed")
+
+
+class JsApi:
+    """What the page may call. Every action is queued onto the UI loop, so a
+    click behaves exactly like a Tk command callback did."""
+
+    ACTIONS = {
+        "on_main_button_click", "select_engine", "set_input_language", "set_output_target",
+        "set_output_style", "swap_languages", "copy_transcript", "copy_customer_comment",
+        "copy_internal_note", "copy_selected_customer", "copy_selected_internal",
+        "reopen_selected_jira", "select_history_entry", "clear_jira_notes",
+        "promote_transcript_to_jira", "generate_jira_from_notes", "regenerate_jira_output",
+        "set_regenerate_style", "select_jira_profile", "clear_paste_text", "paste_from_clipboard",
+        "translate_pasted_text", "save_current_as_default", "start_hotkey_recording_command",
+        "open_update_page",
+    }
+
+    def __init__(self, app):
+        self._app = app
+
+    def ready(self):
+        return self._app.ui_snapshot()
+
+    def act(self, name, args=None):
+        if name not in self.ACTIONS:
+            return False
+        fn = getattr(self._app, name)
+        self._app.after(0, fn, *(args or []))
+        return True
+
+    def text_changed(self, name, value):
+        if name in self._app.texts:
+            self._app.texts[name] = value or ""
+            if name == "raw_notes":
+                self._app.after(0, self._app.sync_raw_notes_from_widget)
+        return True
+
+    def settings_get(self):
+        return self._app.settings_snapshot()
+
+    def settings_save(self, data):
+        self._app.after(0, self._app.save_settings_from_ui, data)
+        return True
+
+    def settings_test(self, data):
+        self._app.start_settings_test(data)
+        return True
+
+    def settings_pull(self, data):
+        self._app.start_offline_download(data)
+        return True
+
+    def profiles_get(self):
+        return self._app.profiles_snapshot()
+
+    def profiles_save(self, data):
+        return self._app.save_profiles_from_ui(data)
+
+    def profiles_test(self, data):
+        self._app.start_profile_test(data)
+        return True
+
+
 class DictationApp:
-    def __init__(self, root):
-        self.root = root
-        self.root.title(APP_TITLE)
-        self.root.geometry("860x720")
-        self.root.minsize(820, 660)
-        self.root.attributes("-topmost", True)
-        self.root.after(400, lambda: self.root.attributes("-topmost", False))
-        self.root.configure(fg_color=COLOR_WINDOW)
-        self.set_window_icon()
-        self.root.eval("tk::PlaceWindow . center")
+    def __init__(self):
+        self.loop = UiLoop(self.log_exception)
+        self.pusher = UiPusher(self.log_exception)
+        self.window = None
+        self.ui = {}
+        # The page owns the editors; these mirrors are what the logic reads,
+        # kept current by JsApi.text_changed on every edit.
+        self.texts = {"result": "", "customer": "", "internal": "", "raw_notes": "", "paste": ""}
+        self.mic_level = 0.0
 
         self.settings = self.load_settings()
         self.default_mode_key = self.settings.get("default_mode", "slow")
@@ -687,6 +880,7 @@ class DictationApp:
         self.last_dictation = None
         self.style_rerender_busy = False
         self.silence_timeout_setting = self.settings.get("silence_timeout", DEFAULT_SILENCE_TIMEOUT)
+        self.speech_vocabulary = self.settings.get("speech_vocabulary", "")
         self.configured_api_key = self.settings.get("api_key", "")
         self.configured_gemini_key = self.settings.get("gemini_api_key", "")
         self.text_provider = self.settings.get("text_provider", "openai")
@@ -756,9 +950,13 @@ class DictationApp:
         self.generating_jira = False
         self.translating_text = False
         self.update_dismissed_tag = self.settings.get("update_dismissed_tag", "")
+        self.regenerate_style = (
+            self.default_regenerate_style
+            if self.default_regenerate_style in REGENERATE_CHOICES
+            else "Standard (Default)"
+        )
 
         self.build_ui()
-        self.setup_bindings()
         self.start_global_hotkey_listener()
         self.refresh_cache_status()
         self.set_input_language(self.input_language, update_status=False)
@@ -778,571 +976,69 @@ class DictationApp:
         self.poll_command_file()
         self.check_for_update_async()
 
+    # ------------------------------------------------------------ web bridge
+    def after(self, ms, fn, *args):
+        self.loop.after(ms, fn, *args)
+
+    def push(self, **patch):
+        for key, value in patch.items():
+            if key == "texts":
+                self.ui.setdefault("texts", {}).update(value)
+            elif key != "edit_reset":
+                self.ui[key] = value
+        self.pusher.push(patch)
+
+    def ui_snapshot(self):
+        snap = dict(self.ui)
+        snap["texts"] = dict(self.texts)
+        return snap
+
+    def attach_window(self, window):
+        self.window = window
+        self.pusher.window = window
+        threading.Thread(target=self._level_loop, name="ui-level", daemon=True).start()
+
+    def push_level(self, rms, threshold):
+        # Called from the capture thread: only stores the value. A separate
+        # thread ships it, so a slow web view can never stall the mic loop.
+        self.mic_level = min(1.0, rms / max(threshold * 2.5, 1))
+
+    def _level_loop(self):
+        sent = 0.0
+        while True:
+            time.sleep(0.05)
+            level = self.mic_level if self.is_recording else 0.0
+            if level == sent == 0.0:
+                continue
+            sent = level
+            try:
+                self.window.run_js(f"window.bp && window.bp.level({level:.3f})")
+            except Exception:
+                pass
+
     # ------------------------------------------------------------------ UI
     def build_ui(self):
-        container = ctk.CTkFrame(self.root, fg_color=COLOR_WINDOW)
-        container.pack(fill=tk.BOTH, expand=True, padx=20, pady=16)
-
-        # Two-column shell: left = controls, right = output panel -------
-        container.grid_rowconfigure(0, weight=1)
-        container.grid_columnconfigure(0, weight=0, minsize=360)
-        container.grid_columnconfigure(1, weight=1)
-        left_col = ctk.CTkFrame(container, fg_color="transparent", width=360)
-        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
-        # Children are pack-managed, so pack_propagate(False) is what keeps the
-        # column at a fixed width regardless of the (variable) talk-button text.
-        left_col.pack_propagate(False)
-        self.right_col = ctk.CTkFrame(
-            container,
-            fg_color=COLOR_CARD,
-            border_color=COLOR_CARD_BORDER,
-            border_width=1,
-            corner_radius=14,
+        self.push(
+            app={"name": APP_NAME, "version": APP_VERSION},
+            languages=[{"key": v, "label": k} for k, v in LANGUAGE_CHOICES.items()],
+            styles=list(OUTPUT_STYLES.keys()),
+            regenerate_choices=list(REGENERATE_CHOICES.keys()),
+            regenerate_style=self.regenerate_style,
+            style=self.output_style,
+            dictate_tab="transcript",
+            jira_tab="raw",
+            busy=False,
+            talk={"state": "loading", "text": "Loading"},
+            status={"text": "Loading API mode...", "tone": "muted"},
+            history=[],
+            history_sel=0,
         )
-        self.right_col.grid(row=0, column=1, sticky="nsew")
-
-        # Header --------------------------------------------------------
-        header = ctk.CTkFrame(left_col, fg_color="transparent")
-        header.pack(fill=tk.X)
-        self.title_label = ctk.CTkLabel(
-            header,
-            text="BananaPhone",
-            font=ctk.CTkFont(size=24, weight="bold"),
-            text_color=COLOR_TITLE,
-        )
-        self.title_label.pack()
-        self.status_label = ctk.CTkLabel(
-            header,
-            text="Loading API mode...",
-            font=ctk.CTkFont(size=13),
-            text_color=COLOR_MUTED,
-            wraplength=300,
-        )
-        self.status_label.pack(pady=(2, 0))
-
-        # Route card ----------------------------------------------------
-        self.route_frame = ctk.CTkFrame(
-            left_col,
-            fg_color=COLOR_CARD,
-            border_color=COLOR_CARD_BORDER,
-            border_width=1,
-            corner_radius=14,
-        )
-        self.route_frame.pack(fill=tk.X, pady=(16, 8))
-
-        self.engine_var = tk.StringVar(value="Jira Mode" if self.jira_mode else MODE_LABELS.get(self.mode_key, "Dictate"))
-        self.input_var = tk.StringVar(value=LANGUAGE_LABELS.get(self.input_language, "English"))
-        self.output_var = tk.StringVar(value=LANGUAGE_LABELS.get(self.output_target, "English"))
-
-        self.engine_combo = ctk.CTkSegmentedButton(
-            self.route_frame,
-            values=list(MODE_CHOICES.keys()),
-            variable=self.engine_var,
-            command=self.on_engine_selected,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            height=36,
-            corner_radius=8,
-            fg_color=COLOR_FIELD,
-            selected_color=BTN_PRIMARY,
-            selected_hover_color=BTN_PRIMARY_HOVER,
-            unselected_color=COLOR_FIELD,
-            unselected_hover_color=BTN_NEUTRAL_HOVER,
-        )
-        self.engine_combo.grid(row=0, column=0, columnspan=2, padx=10, pady=(12, 4), sticky="ew")
-        self.input_combo = self._build_route_field(
-            self.route_frame, 0, "INPUT", self.input_var,
-            tuple(LANGUAGE_CHOICES.keys()), self.on_input_selected, row=1,
-        )
-        self.output_combo = self._build_route_field(
-            self.route_frame, 1, "OUTPUT", self.output_var,
-            tuple(LANGUAGE_CHOICES.keys()), self.on_output_selected, row=1,
-        )
-        # Output style sits directly under the two language selectors, because it
-        # is the third leg of the same decision: what goes in, what comes out, and
-        # how hard the model is allowed to rewrite it. Segmented button on purpose
-        # -- same visual language as Dictate/Jira above it, one click, no dropdown
-        # to open, and both options stay readable without being selected.
-        self.style_label = ctk.CTkLabel(
-            self.route_frame,
-            text="OUTPUT STYLE",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=COLOR_MUTED,
-        )
-        self.style_label.grid(row=2, column=0, columnspan=2, padx=10, pady=(8, 0), sticky="w")
-        self.style_var = tk.StringVar(value=self.output_style)
-        self.style_combo = ctk.CTkSegmentedButton(
-            self.route_frame,
-            values=list(OUTPUT_STYLES.keys()),
-            variable=self.style_var,
-            command=self.on_style_selected,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=30,
-            corner_radius=8,
-            fg_color=COLOR_FIELD,
-            selected_color=BTN_PRIMARY,
-            selected_hover_color=BTN_PRIMARY_HOVER,
-            unselected_color=COLOR_FIELD,
-            unselected_hover_color=BTN_NEUTRAL_HOVER,
-        )
-        self.style_combo.grid(row=3, column=0, columnspan=2, padx=10, pady=(2, 12), sticky="ew")
-
-        for column in range(2):
-            self.route_frame.grid_columnconfigure(column, weight=1)
-
-        self.route_label = ctk.CTkLabel(
-            left_col,
-            text="Click to talk. Auto-stops after silence. Ctrl+Shift+D toggles quick dictation.",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_SUBTLE,
-            wraplength=300,
-        )
-        self.route_label.pack(pady=(0, 10))
-        self.privacy_label = ctk.CTkLabel(
-            left_col,
-            text="",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=COLOR_MUTED,
-            wraplength=300,
-        )
-        self.privacy_label.pack(pady=(0, 8))
-
-        # Main talk button ---------------------------------------------
-        self.hold_button = ctk.CTkButton(
-            left_col,
-            text="PRESS TO TALK",
-            font=ctk.CTkFont(size=17, weight="bold"),
-            height=64,
-            corner_radius=16,
-            fg_color=TALK_IDLE,
-            hover_color=TALK_IDLE_HOVER,
-            text_color=TALK_IDLE_TEXT,
-            command=self.on_main_button_click,
-        )
-        self.hold_button.pack(fill=tk.X, padx=4, pady=(0, 12))
-
-        # Normal result area (Dictate): a single-tab CTkTabview mirroring the
-        # Jira tabview exactly, so switching modes has zero size/position jump
-        # and the "Transcript" header is the native selected tab pill.
-        self.dictate_tabs = ctk.CTkTabview(
-            self.right_col,
-            fg_color=COLOR_CARD,
-            segmented_button_fg_color=COLOR_FIELD,
-            segmented_button_selected_color=BTN_PRIMARY,
-            segmented_button_selected_hover_color=BTN_PRIMARY_HOVER,
-            corner_radius=12,
-        )
-        self.transcript_tab = self.dictate_tabs.add("Transcript")
-        self.transcript_actions_frame = ctk.CTkFrame(self.transcript_tab, fg_color="transparent")
-        self.transcript_actions_frame.pack(fill=tk.X, padx=4, pady=(4, 0))
-        self.copy_transcript_button = ctk.CTkButton(
-            self.transcript_actions_frame,
-            text="Copy Transcript",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.copy_transcript,
-        )
-        self.copy_transcript_button.pack(side=tk.RIGHT)
-        self.send_to_jira_button = ctk.CTkButton(
-            self.transcript_actions_frame,
-            text="\u2192 JIRA",
-            width=80,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_PRIMARY,
-            hover_color=BTN_PRIMARY_HOVER,
-            command=self.promote_transcript_to_jira,
-        )
-        self.send_to_jira_button.pack(side=tk.LEFT)
-        self.result_text = self._build_panel_textbox(self.transcript_tab)
-        self.edit_transcript_button = ctk.CTkButton(
-            self.transcript_actions_frame,
-            text="Edit",
-            width=70,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=lambda: self.toggle_panel_edit(self.result_text, self.edit_transcript_button),
-        )
-        self.edit_transcript_button.pack(side=tk.RIGHT, padx=(0, 6))
-
-        # Paste & translate: same INPUT->OUTPUT route and text provider as
-        # dictation, but the source is text he already has instead of the mic.
-        self.translate_tab = self.dictate_tabs.add("Translate")
-        self.translate_actions_frame = ctk.CTkFrame(self.translate_tab, fg_color="transparent")
-        self.translate_actions_frame.pack(fill=tk.X, padx=4, pady=(4, 0))
-        self.translate_button = ctk.CTkButton(
-            self.translate_actions_frame,
-            text="Translate  \u00b7  Ctrl+Enter",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_PRIMARY,
-            hover_color=BTN_PRIMARY_HOVER,
-            command=self.translate_pasted_text,
-        )
-        self.translate_button.pack(side=tk.LEFT)
-        self.clear_paste_button = ctk.CTkButton(
-            self.translate_actions_frame,
-            text="Clear",
-            width=70,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.clear_paste_text,
-        )
-        self.clear_paste_button.pack(side=tk.RIGHT)
-        self.paste_clipboard_button = ctk.CTkButton(
-            self.translate_actions_frame,
-            text="Paste",
-            width=70,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.paste_from_clipboard,
-        )
-        self.paste_clipboard_button.pack(side=tk.RIGHT, padx=(0, 6))
-        self.paste_text = self._build_panel_textbox(self.translate_tab, editable=True)
-        self.paste_text.bind("<Control-Return>", self.on_translate_hotkey)
-        self.paste_text.bind("<Control-KP_Enter>", self.on_translate_hotkey)
-
-        # Coach panel (right column, bottom) ---------------------------
-        # Packed with side=BOTTOM before either tabview is packed, so the tabs
-        # keep expanding into whatever is left and switching Dictate <-> Jira
-        # never moves it.
-        self.coach_frame = ctk.CTkFrame(self.right_col, fg_color="transparent")
-        coach_header = ctk.CTkFrame(self.coach_frame, fg_color="transparent")
-        coach_header.pack(fill=tk.X, padx=4)
-        self.coach_title_label = ctk.CTkLabel(
-            coach_header,
-            text="Language coach",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=COLOR_TITLE,
-        )
-        self.coach_title_label.pack(side=tk.LEFT)
-        self.coach_weakness_label = ctk.CTkLabel(
-            coach_header,
-            text="",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_SUBTLE,
-        )
-        self.coach_weakness_label.pack(side=tk.RIGHT)
-        self.coach_text = ctk.CTkTextbox(
-            self.coach_frame,
-            height=118,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            border_color=COLOR_CARD_BORDER,
-            border_width=1,
-            corner_radius=8,
-            wrap="word",
-        )
-        self.coach_text.pack(fill=tk.X, padx=4, pady=(2, 4))
-        self.coach_text.configure(state="disabled", text_color=COLOR_TITLE)
+        self.refresh_jira_profile_menu()
         self.refresh_coach_weakness()
         self.set_coach_text(
             "Set INPUT and OUTPUT to the same language you are learning (e.g. English "
             "-> English) and dictate. Corrections show up here, never on the clipboard."
         )
-
-        # Jira controls (left column) ----------------------------------
-        self.jira_controls_frame = ctk.CTkFrame(left_col, fg_color="transparent")
-
-        self.jira_status_frame = ctk.CTkFrame(self.jira_controls_frame, fg_color="transparent")
-        self.jira_status_frame.pack(fill=tk.X, pady=(0, 6))
-        self.jira_notes_count_label = ctk.CTkLabel(
-            self.jira_status_frame,
-            text="0 notes captured",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=COLOR_INFO,
-        )
-        self.jira_notes_count_label.pack(side=tk.LEFT)
-        self.last_generated_label = ctk.CTkLabel(
-            self.jira_status_frame,
-            text="Not generated yet",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_SUBTLE,
-        )
-        self.last_generated_label.pack(side=tk.RIGHT)
-
-        self.jira_actions_frame = ctk.CTkFrame(self.jira_controls_frame, fg_color="transparent")
-        self.jira_actions_frame.pack(fill=tk.X, pady=(0, 8))
-        self.jira_actions_frame.grid_columnconfigure(0, weight=1)
-        self.jira_actions_frame.grid_columnconfigure(1, weight=0)
-
-        self.generate_jira_button = ctk.CTkButton(
-            self.jira_actions_frame,
-            text="Generate",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=32,
-            corner_radius=10,
-            fg_color=BTN_PRIMARY,
-            hover_color=BTN_PRIMARY_HOVER,
-            command=self.generate_jira_from_notes,
-        )
-        self.generate_jira_button.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=(0, 6))
-
-        self.clear_notes_button = ctk.CTkButton(
-            self.jira_actions_frame,
-            text="Clear",
-            width=90,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=32,
-            corner_radius=10,
-            fg_color=BTN_DANGER,
-            hover_color=BTN_DANGER_HOVER,
-            command=self.clear_jira_notes,
-        )
-        self.clear_notes_button.grid(row=0, column=1, sticky="ew", pady=(0, 6))
-
-        self.regenerate_var = tk.StringVar(value=self.default_regenerate_style)
-        self.regenerate_menu = ctk.CTkOptionMenu(
-            self.jira_actions_frame,
-            variable=self.regenerate_var,
-            values=list(REGENERATE_CHOICES.keys()),
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            button_color=BTN_NEUTRAL,
-            button_hover_color=BTN_NEUTRAL_HOVER,
-            corner_radius=8,
-        )
-        self.regenerate_menu.grid(row=1, column=0, sticky="ew", padx=(0, 6))
-
-        self.regenerate_button = ctk.CTkButton(
-            self.jira_actions_frame,
-            text="Regenerate",
-            width=90,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=32,
-            corner_radius=10,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.regenerate_jira_output,
-        )
-        self.regenerate_button.grid(row=1, column=1, sticky="ew")
-
-        self.jira_profile_frame = ctk.CTkFrame(self.jira_controls_frame, fg_color="transparent")
-        self.jira_profile_frame.pack(fill=tk.X, pady=(0, 8))
-        ctk.CTkLabel(
-            self.jira_profile_frame,
-            text="PROFILE",
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color=COLOR_MUTED,
-        ).pack(side=tk.LEFT, padx=(2, 8))
-        self.jira_profile_var = tk.StringVar(value=self.active_profile()["name"])
-        self.jira_profile_menu = ctk.CTkOptionMenu(
-            self.jira_profile_frame,
-            variable=self.jira_profile_var,
-            values=self.jira_profile_names(),
-            command=self.on_jira_profile_selected,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            button_color=BTN_NEUTRAL,
-            button_hover_color=BTN_NEUTRAL_HOVER,
-            corner_radius=8,
-            dropdown_fg_color=COLOR_CARD,
-            dropdown_hover_color=BTN_PRIMARY,
-        )
-        self.jira_profile_menu.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        self.jira_tabs = ctk.CTkTabview(
-            self.right_col,
-            fg_color=COLOR_CARD,
-            segmented_button_fg_color=COLOR_FIELD,
-            segmented_button_selected_color=BTN_PRIMARY,
-            segmented_button_selected_hover_color=BTN_PRIMARY_HOVER,
-            corner_radius=12,
-        )
-
-        self.raw_notes_tab = self.jira_tabs.add("Raw Notes")
-        self.customer_tab = self.jira_tabs.add("Customer")
-        self.internal_tab = self.jira_tabs.add("Internal")
-        self.history_tab = self.jira_tabs.add("History")
-
-        self.raw_notes_text = self._build_panel_textbox(self.raw_notes_tab, editable=True)
-
-        self.customer_actions_frame = ctk.CTkFrame(self.customer_tab, fg_color="transparent")
-        self.customer_actions_frame.pack(fill=tk.X, padx=4, pady=(4, 0))
-        self.copy_customer_button = ctk.CTkButton(
-            self.customer_actions_frame,
-            text="Copy Customer Comment",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.copy_customer_comment,
-        )
-        self.copy_customer_button.pack(side=tk.RIGHT)
-        self.customer_text = self._build_panel_textbox(self.customer_tab)
-        self.edit_customer_button = ctk.CTkButton(
-            self.customer_actions_frame,
-            text="Edit",
-            width=70,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=lambda: self.toggle_panel_edit(self.customer_text, self.edit_customer_button),
-        )
-        self.edit_customer_button.pack(side=tk.RIGHT, padx=(0, 6))
-
-        self.internal_actions_frame = ctk.CTkFrame(self.internal_tab, fg_color="transparent")
-        self.internal_actions_frame.pack(fill=tk.X, padx=4, pady=(4, 0))
-        self.copy_internal_button = ctk.CTkButton(
-            self.internal_actions_frame,
-            text="Copy Internal Note",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.copy_internal_note,
-        )
-        self.copy_internal_button.pack(side=tk.RIGHT)
-        self.internal_text = self._build_panel_textbox(self.internal_tab)
-        self.edit_internal_button = ctk.CTkButton(
-            self.internal_actions_frame,
-            text="Edit",
-            width=70,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=lambda: self.toggle_panel_edit(self.internal_text, self.edit_internal_button),
-        )
-        self.edit_internal_button.pack(side=tk.RIGHT, padx=(0, 6))
-        self.history_text = self._build_panel_textbox(self.history_tab)
-
-        self.history_actions_frame = ctk.CTkFrame(self.history_tab, fg_color="transparent")
-        self.history_actions_frame.pack(pady=(6, 0))
-        ctk.CTkButton(
-            self.history_actions_frame,
-            text="Reopen",
-            width=80,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.reopen_selected_jira,
-        ).pack(side=tk.LEFT, padx=(4, 6))
-        ctk.CTkButton(
-            self.history_actions_frame,
-            text="Copy Customer",
-            width=110,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.copy_selected_customer,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        ctk.CTkButton(
-            self.history_actions_frame,
-            text="Copy Internal",
-            width=110,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            height=28,
-            corner_radius=8,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.copy_selected_internal,
-        ).pack(side=tk.LEFT)
-
-        self.jira_validation_label = ctk.CTkLabel(
-            self.jira_controls_frame,
-            text="Output not generated yet",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_SUBTLE,
-            wraplength=300,
-        )
-        self.jira_validation_label.pack(fill=tk.X, pady=(6, 0))
-
-        # Bottom bar ----------------------------------------------------
-        self.bottom_frame = ctk.CTkFrame(left_col, fg_color="transparent")
-        self.bottom_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
-
-        self.cache_label = ctk.CTkLabel(
-            self.bottom_frame,
-            text="Models: checking...",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_SUBTLE,
-        )
-        self.cache_label.pack(pady=(0, 2))
-
-        self.defaults_label = ctk.CTkLabel(
-            self.bottom_frame,
-            text="Default: loading...",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_MUTED,
-        )
-        self.defaults_label.pack(pady=(0, 8))
-
-        self.bottom_actions_frame = ctk.CTkFrame(self.bottom_frame, fg_color="transparent")
-        self.bottom_actions_frame.pack()
-
-        self.save_defaults_button = ctk.CTkButton(
-            self.bottom_actions_frame,
-            text="Set Default",
-            width=130,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=34,
-            corner_radius=10,
-            fg_color=BTN_GOOD,
-            hover_color=BTN_GOOD_HOVER,
-            command=self.save_current_as_default,
-        )
-        self.save_defaults_button.grid(row=0, column=0, padx=6)
-
-        self.settings_button = ctk.CTkButton(
-            self.bottom_actions_frame,
-            text="⚙  Settings",
-            width=130,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=34,
-            corner_radius=10,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.open_settings_window,
-        )
-        self.settings_button.grid(row=0, column=1, padx=6)
-
-    def _build_route_field(self, parent, column, label, variable, values, handler, row=0):
-        group = ctk.CTkFrame(parent, fg_color="transparent")
-        group.grid(row=row, column=column, padx=10, pady=12, sticky="ew")
-        ctk.CTkLabel(
-            group,
-            text=label,
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color=COLOR_MUTED,
-        ).pack(anchor="w", pady=(0, 4))
-        menu = ctk.CTkOptionMenu(
-            group,
-            variable=variable,
-            values=list(values),
-            command=handler,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            button_color=BTN_NEUTRAL,
-            button_hover_color=BTN_NEUTRAL_HOVER,
-            corner_radius=8,
-            dropdown_fg_color=COLOR_CARD,
-            dropdown_hover_color=BTN_PRIMARY,
-        )
-        menu.pack(fill=tk.X)
-        return menu
 
     @staticmethod
     def humanize_api_error(code, body):
@@ -1370,50 +1066,14 @@ class DictationApp:
             return f"{prefix}: {message[:140]}" if message else prefix
         return f"HTTP {code}: {message[:140]}" if message else f"HTTP {code}"
 
-    def _build_panel_textbox(self, parent, editable=False):
-        textbox = ctk.CTkTextbox(
-            parent,
-            height=160,
-            font=ctk.CTkFont(size=13),
-            fg_color=COLOR_FIELD,
-            border_color=COLOR_CARD_BORDER,
-            border_width=1,
-            corner_radius=8,
-            wrap="word",
-        )
-        textbox.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
-        # Every panel gets an explicit colour. The theme default is already too
-        # dim on this near-black field, and CustomTkinter dims it further for a
-        # disabled widget -- but read-only is not inactive, and an editable panel
-        # is not a placeholder. Pinning it covers Raw Notes and Translate too.
-        textbox.configure(text_color=COLOR_TITLE)
-        if not editable:
-            textbox.configure(state="disabled")
-        return textbox
-
     def set_window_icon(self):
-        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-        try:
-            if sys.platform == "win32":
+        if sys.platform == "win32":
+            try:
                 # Own taskbar identity instead of grouping under python/pythonw.
                 import ctypes
                 ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CascoDigital.BananaPhone")
-                ico_path = os.path.join(base, "assets", "bananaphone.ico")
-                self.root.iconbitmap(default=ico_path)
-                # CustomTkinter re-applies its own icon ~200ms after startup; beat it.
-                self.root.after(400, lambda: self.root.iconbitmap(default=ico_path))
-            else:
-                icon_path = os.path.join(base, "assets", "bananaphone-256.png")
-                self._icon_image = tk.PhotoImage(file=icon_path)
-                self.root.iconphoto(True, self._icon_image)
-        except Exception:
-            self.log_exception("window icon not loaded")
-
-    def setup_bindings(self):
-        self.root.bind_all("<Control-Shift-d>", self.on_quick_hotkey)
-        self.root.bind_all("<Control-Shift-D>", self.on_quick_hotkey)
-        self.root.bind_all("<Control-Shift-j>", self.on_promote_hotkey)
-        self.root.bind_all("<Control-Shift-J>", self.on_promote_hotkey)
+            except Exception:
+                self.log_exception("app user model id not set")
 
     def start_global_hotkey_listener(self):
         if pynput_keyboard is None:
@@ -1460,7 +1120,7 @@ class DictationApp:
             if not modifiers_really_down():
                 self.log_event("ignored Ctrl+Shift+D: modifiers not physically held (stale hotkey state)")
                 return
-            self.root.after(0, self.start_hotkey_recording_command)
+            self.after(0, self.start_hotkey_recording_command)
 
         try:
             hotkeys = [
@@ -1470,7 +1130,7 @@ class DictationApp:
                 ),
                 pynput_keyboard.HotKey(
                     pynput_keyboard.HotKey.parse("<ctrl>+<shift>+j"),
-                    lambda: self.root.after(0, self.promote_transcript_to_jira),
+                    lambda: self.after(0, self.promote_transcript_to_jira),
                 ),
             ]
 
@@ -1495,15 +1155,13 @@ class DictationApp:
             self.log_exception(f"global hotkey disabled: {exc}")
 
     def update_status(self, text, color=COLOR_TITLE):
-        self.status_label.configure(text=text, text_color=color)
+        self.push(status={"text": text, "tone": COLOR_TONES.get(color, "plain")})
 
     def config_refresh_button(self, **kwargs):
-        button = self.refresh_button
-        if button is not None and button.winfo_exists():
-            button.configure(**kwargs)
+        # The v2 "Download Models" button is gone; offline models live in Settings.
+        return
 
-    def on_engine_selected(self, _choice=None):
-        choice = MODE_CHOICES.get(self.engine_var.get(), "slow")
+    def select_engine(self, choice):
         if choice == "jira":
             self.set_jira_mode(True)
         else:
@@ -1511,13 +1169,15 @@ class DictationApp:
                 self.set_jira_mode(False, update_engine=False)
             # "Dictate" (slow) resolves to local Whisper when a local text
             # provider is active, so offline stays offline.
-            self.select_mode(self.dictate_speech_mode() if choice == "slow" else choice)
+            self.select_mode(self.dictate_speech_mode())
+        self.push(jira_mode=self.jira_mode)
 
-    def on_input_selected(self, _choice=None):
-        self.set_input_language(LANGUAGE_CHOICES.get(self.input_var.get(), "en"))
-
-    def on_output_selected(self, _choice=None):
-        self.set_output_target(LANGUAGE_CHOICES.get(self.output_var.get(), "en"))
+    def swap_languages(self):
+        if self.is_recording or self.model_loading:
+            return
+        source, target = self.input_language, self.output_target
+        self.set_input_language(target)
+        self.set_output_target(source)
 
     def set_mode_button_states(self):
         busy = (
@@ -1527,98 +1187,36 @@ class DictationApp:
             or self.generating_jira
             or self.translating_text
         )
-        control_state = "disabled" if busy else "normal"
-        self.engine_combo.configure(state=control_state)
-        self.input_combo.configure(state=control_state)
-        self.output_combo.configure(state=control_state)
-        self.config_refresh_button(state=control_state)
-        self.save_defaults_button.configure(state=control_state)
-        self.settings_button.configure(state=control_state)
-        self.generate_jira_button.configure(state=control_state)
-        self.clear_notes_button.configure(state=control_state)
-        self.regenerate_menu.configure(state=control_state)
-        self.regenerate_button.configure(state=control_state)
-        self.copy_customer_button.configure(state=control_state)
-        self.copy_internal_button.configure(state=control_state)
-        self.edit_customer_button.configure(state=control_state)
-        self.edit_internal_button.configure(state=control_state)
-        self.edit_transcript_button.configure(state=control_state)
-        self.copy_transcript_button.configure(state=control_state)
-        self.translate_button.configure(state=control_state)
-        self.paste_clipboard_button.configure(state=control_state)
-        self.clear_paste_button.configure(state=control_state)
+        self.push(busy=bool(busy))
 
     def set_hold_button_idle(self):
-        self.hold_button.configure(
-            text=self.idle_button_text(),
-            fg_color=TALK_IDLE,
-            hover_color=TALK_IDLE_HOVER,
-            text_color=TALK_IDLE_TEXT,
-            state="disabled" if self.model_loading else "normal",
-        )
+        self.push(talk={
+            "state": "loading" if self.model_loading else "idle",
+            "text": self.idle_button_text(),
+            "jira": self.jira_mode,
+        })
 
     def set_hold_button_recording(self):
-        self.hold_button.configure(
-            text="LISTENING...  CLICK TO STOP",
-            fg_color=TALK_REC,
-            hover_color=TALK_REC_HOVER,
-            text_color="#FFFFFF",
-            state="normal",
-        )
+        self.push(talk={"state": "rec", "text": "Listening · click to stop", "jira": self.jira_mode})
 
     def set_hold_button_busy(self, text, color=TALK_BUSY):
-        self.hold_button.configure(
-            text=text,
-            fg_color=color,
-            text_color="#FFFFFF",
-            state="disabled",
-        )
-
-    def toggle_panel_edit(self, widget, button):
-        """Flip a generated-output box between read-only and editable.
-
-        Lets the user tweak a Customer/Internal/Transcript draft in place before
-        copying it, instead of regenerating or editing the raw notes.
-        """
-        # CTkTextbox.cget("state") raises in this CustomTkinter version, so the
-        # button label is the source of truth for the current edit state.
-        if button.cget("text") == "Edit":
-            widget.configure(state="normal")
-            widget.focus_set()
-            button.configure(text="Done", fg_color=BTN_PRIMARY, hover_color=BTN_PRIMARY_HOVER)
-        else:
-            widget.configure(state="disabled")
-            button.configure(text="Edit", fg_color=BTN_NEUTRAL, hover_color=BTN_NEUTRAL_HOVER)
-
-    def reset_edit_button(self, button):
-        if button is not None:
-            button.configure(text="Edit", fg_color=BTN_NEUTRAL, hover_color=BTN_NEUTRAL_HOVER)
+        state = {TALK_LOADING: "loading", TALK_FAIL: "fail"}.get(color, "busy")
+        self.push(talk={"state": state, "text": text.title() if text.isupper() else text, "jira": self.jira_mode})
 
     def set_result_text(self, text):
-        self.result_text.configure(state="normal")
-        self.result_text.delete("1.0", "end")
-        self.result_text.insert("end", text)
-        self.result_text.configure(state="disabled")
-        if hasattr(self, "edit_transcript_button"):
-            self.reset_edit_button(self.edit_transcript_button)
+        self.texts["result"] = text
+        self.push(texts={"result": text}, edit_reset=["result"])
 
-    def set_text_widget(self, widget, text, editable=False):
-        widget.configure(state="normal")
-        widget.delete("1.0", "end")
-        widget.insert("end", text)
-        if not editable:
-            widget.configure(state="disabled")
+    def set_text_widget(self, name, text, editable=False):
+        self.texts[name] = text
+        self.push(texts={name: text}, edit_reset=[] if editable else [name])
 
     def set_jira_text(self, customer_comment, internal_note):
-        self.set_text_widget(self.customer_text, customer_comment)
-        self.set_text_widget(self.internal_text, internal_note)
-        if hasattr(self, "edit_customer_button"):
-            self.reset_edit_button(self.edit_customer_button)
-        if hasattr(self, "edit_internal_button"):
-            self.reset_edit_button(self.edit_internal_button)
+        self.set_text_widget("customer", customer_comment)
+        self.set_text_widget("internal", internal_note)
 
     def refresh_raw_notes_text(self):
-        self.set_text_widget(self.raw_notes_text, "\n\n".join(self.jira_raw_notes), editable=True)
+        self.set_text_widget("raw_notes", "\n\n".join(self.jira_raw_notes), editable=True)
         self.refresh_jira_status()
 
     def sync_raw_notes_from_widget(self):
@@ -1627,61 +1225,37 @@ class DictationApp:
         The box is the source of truth at generate time, so a tweaked name or
         wording the user typed before generating actually reaches the model.
         """
-        if not hasattr(self, "raw_notes_text"):
-            return
-        text = self.raw_notes_text.get("1.0", "end").strip()
+        text = self.texts.get("raw_notes", "").strip()
         self.jira_raw_notes = [note.strip() for note in text.split("\n\n") if note.strip()]
         self.refresh_jira_status()
 
     def refresh_jira_status(self):
-        if not hasattr(self, "jira_notes_count_label"):
-            return
         count = len(self.jira_raw_notes)
-        self.jira_notes_count_label.configure(
-            text=f"{count} note{'s' if count != 1 else ''} captured"
-        )
-        if self.last_jira_output:
-            self.last_generated_label.configure(text=f"Last generated {self.last_jira_output.get('time', '')}")
-        else:
-            self.last_generated_label.configure(text="Not generated yet")
+        last = f"Last generated {self.last_jira_output.get('time', '')}" if self.last_jira_output else "Not generated yet"
+        self.push(jira_status={
+            "notes": f"{count} note{'s' if count != 1 else ''} captured",
+            "count": count,
+            "last": last,
+        })
 
     def set_validation_status(self, messages, ok=True):
-        if not hasattr(self, "jira_validation_label"):
-            return
         if not messages:
             messages = ["Output structure OK"]
             ok = True
-        self.jira_validation_label.configure(
-            text=" | ".join(messages),
-            text_color=COLOR_OK if ok else COLOR_WARN,
-        )
+        self.push(jira_validation={"text": " | ".join(messages), "ok": bool(ok)})
 
     def refresh_history_text(self):
-        if not hasattr(self, "history_text"):
-            return
         if self.jira_history and self.selected_history_index >= len(self.jira_history):
             self.selected_history_index = 0
-        widget = self.history_text
-        widget.configure(state="normal")
-        widget.delete("1.0", "end")
-        if not self.jira_history:
-            widget.insert("end", "No generated tickets yet.")
-            widget.configure(state="disabled")
-            return
-        inner = widget._textbox
-        for index, entry in enumerate(self.jira_history):
-            timestamp = entry.get("time", "")
+        items = []
+        for entry in self.jira_history:
             customer = entry.get("customer_comment", "").replace("\n", " ").strip()
-            customer = customer[:120] + ("..." if len(customer) > 120 else "")
-            tag = f"hist_{index}"
-            prefix = "\n" if index else ""
-            widget.insert("end", f"{prefix}{index + 1}. {timestamp} - {customer}\n", (tag,))
-            if index == self.selected_history_index:
-                inner.tag_config(tag, background=BTN_PRIMARY, foreground="#FFFFFF")
-            else:
-                inner.tag_config(tag, background="", foreground="")
-            inner.tag_bind(tag, "<Button-1>", lambda _e, i=index: self.select_history_entry(i))
-        widget.configure(state="disabled")
+            items.append({
+                "time": entry.get("time", ""),
+                "stamp": entry.get("timestamp", ""),
+                "preview": customer[:160] + ("..." if len(customer) > 160 else ""),
+            })
+        self.push(history=items, history_sel=self.selected_history_index)
 
     def select_history_entry(self, index):
         if 0 <= index < len(self.jira_history):
@@ -1696,19 +1270,19 @@ class DictationApp:
         return self.jira_history[self.selected_history_index]
 
     def copy_transcript(self):
-        text = self.result_text.get("1.0", "end").strip()
+        text = self.texts.get("result", "").strip()
         if text:
             self.copy_to_clipboard(text)
             self.update_status("Transcript copied.", COLOR_OK)
 
     def copy_customer_comment(self):
-        text = self.customer_text.get("1.0", "end").strip()
+        text = self.texts.get("customer", "").strip()
         if text:
             self.copy_to_clipboard(text)
             self.update_status("Customer Comment copied.", COLOR_OK)
 
     def copy_internal_note(self):
-        text = self.internal_text.get("1.0", "end").strip()
+        text = self.texts.get("internal", "").strip()
         if text:
             self.copy_to_clipboard(text)
             self.update_status("Internal Note copied.", COLOR_OK)
@@ -1735,14 +1309,14 @@ class DictationApp:
         self.set_jira_text(entry.get("customer_comment", ""), entry.get("internal_note", ""))
         self.last_jira_output = {"time": entry.get("time", "")}
         self.refresh_jira_status()
-        self.jira_tabs.set("Customer")
+        self.push(jira_tab="customer")
         self.update_status(f"Jira output #{self.selected_history_index + 1} reopened.", COLOR_OK)
 
     def clear_jira_notes(self):
         self.jira_raw_notes = []
         self.refresh_raw_notes_text()
         self.set_jira_text("", "")
-        self.jira_tabs.set("Raw Notes")
+        self.push(jira_tab="raw")
         self.update_status("JIRA notes cleared.", COLOR_OK)
 
     def add_jira_note(self, text):
@@ -1751,7 +1325,7 @@ class DictationApp:
             return
         self.jira_raw_notes.append(note)
         self.refresh_raw_notes_text()
-        self.jira_tabs.set("Raw Notes")
+        self.push(jira_tab="raw")
 
     def active_trigger_phrases(self):
         return parse_trigger_phrases(
@@ -1774,7 +1348,7 @@ class DictationApp:
             if self.jira_mode:
                 self.update_status("Already in Jira Mode - use Generate.", COLOR_WARN)
                 return
-            text = self.result_text.get("1.0", "end")
+            text = self.texts.get("result", "")
         note = (text or "").strip()
         if not note:
             self.update_status("Nothing in the transcript to send to Jira.", COLOR_WARN)
@@ -1785,7 +1359,7 @@ class DictationApp:
                 # set_jira_mode would refuse. Queue instead of dropping it.
                 if attempts > 0:
                     self.update_status("Loading speech mode - Jira queued...", COLOR_INFO)
-                    self.root.after(
+                    self.after(
                         300,
                         lambda: self.promote_transcript_to_jira(note, generate, attempts - 1),
                     )
@@ -1808,7 +1382,7 @@ class DictationApp:
         # generate_jira_from_notes refuses to run while that is in flight.
         # Wait it out instead of silently dropping the request.
         if self.model_loading and attempts > 0:
-            self.root.after(300, lambda: self.generate_jira_when_ready(attempts - 1))
+            self.after(300, lambda: self.generate_jira_when_ready(attempts - 1))
             return
         self.generate_jira_from_notes()
 
@@ -1831,8 +1405,13 @@ class DictationApp:
         threading.Thread(target=self.generate_jira_worker, args=(notes, style_instruction), daemon=True).start()
 
     def regenerate_jira_output(self):
-        style = REGENERATE_CHOICES.get(self.regenerate_var.get(), "")
+        style = REGENERATE_CHOICES.get(self.regenerate_style, "")
         self.generate_jira_from_notes(style_instruction=style)
+
+    def set_regenerate_style(self, label):
+        if label in REGENERATE_CHOICES:
+            self.regenerate_style = label
+        self.push(regenerate_style=self.regenerate_style)
 
     def generate_jira_worker(self, notes, style_instruction=None):
         try:
@@ -1844,15 +1423,15 @@ class DictationApp:
             if not customer_comment:
                 raise RuntimeError("JIRA output returned empty Customer Comment")
             self.copy_to_clipboard(customer_comment)
-            self.root.after(0, self.finish_generate_jira, customer_comment, internal_note, elapsed, notes)
+            self.after(0, self.finish_generate_jira, customer_comment, internal_note, elapsed, notes)
         except Exception as exc:
             self.log_exception("generate_jira_worker failed")
-            self.root.after(0, self.fail_generate_jira, str(exc)[:80])
+            self.after(0, self.fail_generate_jira, str(exc)[:80])
 
     def finish_generate_jira(self, customer_comment, internal_note, elapsed, notes):
         self.generating_jira = False
         self.set_jira_text(customer_comment, internal_note)
-        self.jira_tabs.set("Customer")
+        self.push(jira_tab="customer")
         generated_time = datetime.now().strftime("%H:%M")
         self.last_jira_output = {"time": generated_time}
         self.add_jira_history_entry(notes, customer_comment, internal_note, generated_time)
@@ -1872,25 +1451,38 @@ class DictationApp:
 
     # --- Paste & translate --------------------------------------------
     def clear_paste_text(self):
-        self.paste_text.configure(state="normal")
-        self.paste_text.delete("1.0", "end")
+        self.set_text_widget("paste", "", editable=True)
 
     def paste_from_clipboard(self):
-        try:
-            clip = self.root.clipboard_get()
-        except Exception:
-            clip = ""
+        clip = self.read_clipboard()
         if not clip.strip():
             self.update_status("Clipboard is empty (or holds no text).", COLOR_WARN)
             return
-        self.paste_text.configure(state="normal")
-        self.paste_text.delete("1.0", "end")
-        self.paste_text.insert("end", clip)
+        self.set_text_widget("paste", clip, editable=True)
         self.update_status("Clipboard pasted. Ctrl+Enter to translate.", COLOR_INFO)
 
-    def on_translate_hotkey(self, _event=None):
-        self.translate_pasted_text()
-        return "break"
+    def read_clipboard(self):
+        system = platform.system().lower()
+        commands = []
+        if system == "windows" and shutil.which("powershell.exe"):
+            commands.append([
+                "powershell.exe", "-NoProfile", "-Command",
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ])
+        elif system == "darwin" and shutil.which("pbpaste"):
+            commands.append(["pbpaste"])
+        if os.environ.get("XDG_SESSION_TYPE") == "wayland" and shutil.which("wl-paste"):
+            commands.append(["wl-paste", "--no-newline"])
+        if shutil.which("xclip"):
+            commands.append(["xclip", "-selection", "clipboard", "-o"])
+        for command in commands:
+            try:
+                out = subprocess.run(command, capture_output=True, timeout=3)
+                if out.returncode == 0:
+                    return out.stdout.decode("utf-8", errors="replace")
+            except Exception:
+                continue
+        return ""
 
     def translate_pasted_text(self):
         if (
@@ -1901,7 +1493,7 @@ class DictationApp:
             or self.translating_text
         ):
             return
-        source = self.paste_text.get("1.0", "end").strip()
+        source = self.texts.get("paste", "").strip()
         if not source:
             self.update_status("Nothing to translate. Paste text in the Translate tab first.", COLOR_WARN)
             return
@@ -1924,16 +1516,16 @@ class DictationApp:
             if not output:
                 raise RuntimeError("Translation returned empty output")
             self.copy_to_clipboard(output)
-            self.root.after(0, self.finish_translate_text, output, elapsed)
+            self.after(0, self.finish_translate_text, output, elapsed)
         except Exception as exc:
             self.log_exception("translate_text_worker failed")
-            self.root.after(0, self.fail_translate_text, str(exc)[:120])
+            self.after(0, self.fail_translate_text, str(exc)[:120])
 
     def finish_translate_text(self, output, elapsed):
         self.translating_text = False
         self.set_result_text(output)
         # Result lands in Transcript so Copy / Edit / -> JIRA all work on it.
-        self.dictate_tabs.set("Transcript")
+        self.push(dictate_tab="transcript")
         self.set_mode_button_states()
         self.set_hold_button_idle()
         target_name = LANGUAGES[self.target_language()]["name"]
@@ -1946,22 +1538,18 @@ class DictationApp:
         self.update_status(f"Translation error: {error_text}", COLOR_ERROR)
 
     def refresh_output_panel(self):
-        # Order matters: the packer hands the whole cavity to the first widget
-        # that asks to expand, so the fixed-height coach strip has to be placed
-        # BEFORE either tabview or it gets zero height.
-        self.dictate_tabs.pack_forget()
-        self.jira_tabs.pack_forget()
+        self.push(jira_mode=self.jira_mode)
         self.refresh_coach_visibility()
-        if self.jira_mode:
-            self.jira_controls_frame.pack(fill=tk.X, pady=(4, 0))
-            self.jira_tabs.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
-        else:
-            self.jira_controls_frame.pack_forget()
-            self.dictate_tabs.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
 
     def update_title(self):
         mode_label = "Jira Mode" if self.jira_mode else self.mode["label"]
-        self.root.title(f"{APP_TITLE} — {mode_label}")
+        title = f"{APP_TITLE} — {mode_label}"
+        self.push(title=title)
+        if self.window is not None:
+            try:
+                self.window.set_title(title)
+            except Exception:
+                pass
 
     def select_mode(self, mode_key):
         if self.is_recording or self.model_loading:
@@ -1970,10 +1558,9 @@ class DictationApp:
             return
         self.mode_key = mode_key
         self.mode = MODES[mode_key]
-        if hasattr(self, "engine_var"):
-            self.engine_var.set("Jira Mode" if self.jira_mode else MODE_LABELS.get(mode_key, "Dictate"))
+        self.push(jira_mode=self.jira_mode)
         self.update_title()
-        self.route_label.configure(text=self.current_route_status())
+        self.refresh_route()
         self.refresh_privacy_status()
         self.refresh_defaults_label()
         self.set_mode_button_states()
@@ -1988,11 +1575,9 @@ class DictationApp:
             # Fresh entry into Jira Mode: drop leftover notes from a previous
             # ticket so dictate->jira->back transitions don't bleed noise in.
             self.clear_jira_notes()
-        if update_engine:
-            self.engine_var.set("Jira Mode" if enabled else MODE_LABELS.get(self.mode_key, "Dictate"))
         self.update_title()
         self.refresh_output_panel()
-        self.route_label.configure(text=self.current_route_status())
+        self.refresh_route()
         self.refresh_privacy_status()
         self.refresh_defaults_label()
         self.set_hold_button_idle()
@@ -2011,24 +1596,17 @@ class DictationApp:
         """Jira Mode keeps its pre-3.0 behaviour; the selector is Dictate-only."""
         return "Professional" if self.jira_mode else self.output_style
 
-    def on_style_selected(self, _value=None):
-        self.set_output_style(self.style_var.get())
-
     def set_output_style(self, style_key):
         if self.is_recording or self.model_loading or style_key not in OUTPUT_STYLES:
-            # Snap the widget back so it never shows a state the app is not in.
-            if hasattr(self, "style_var"):
-                self.style_var.set(self.output_style)
+            # Snap the control back so it never shows a state the app is not in.
+            self.push(style=self.output_style)
             return
         self.output_style = style_key
-        if hasattr(self, "style_var"):
-            self.style_var.set(style_key)
-        if hasattr(self, "route_label"):
-            self.route_label.configure(text=self.current_route_status())
+        self.push(style=style_key)
+        self.refresh_route()
         self.write_settings()
         self.rerender_last_dictation()
 
-    # --- restyling what he already said --------------------------------
     def rerender_last_dictation(self):
         """Re-render the previous dictation in the newly selected style.
 
@@ -2060,12 +1638,12 @@ class DictationApp:
                 raise RuntimeError("Restyle returned empty output")
         except Exception as exc:
             self.log_exception("restyle_worker failed")
-            self.root.after(0, self.fail_restyle, str(exc)[:120])
+            self.after(0, self.fail_restyle, str(exc)[:120])
             return
         # Guard against a second dictation having landed while this was in flight.
         if self.last_dictation is last:
             last["outputs"][style_key] = output
-        self.root.after(0, self.finish_restyle, output, style_key)
+        self.after(0, self.finish_restyle, output, style_key)
 
     def finish_restyle(self, output, style_key):
         self.style_rerender_busy = False
@@ -2089,10 +1667,9 @@ class DictationApp:
         if self.is_recording or self.model_loading or language_key not in LANGUAGES:
             return
         self.input_language = language_key
-        if hasattr(self, "input_var"):
-            self.input_var.set(LANGUAGE_LABELS.get(language_key, "English"))
+        self.push(input=language_key)
         if update_status:
-            self.route_label.configure(text=self.current_route_status())
+            self.refresh_route()
             self.refresh_privacy_status()
         self.refresh_output_panel()
         self.refresh_defaults_label()
@@ -2102,10 +1679,9 @@ class DictationApp:
         if self.is_recording or self.model_loading or target_key not in OUTPUT_TARGETS:
             return
         self.output_target = target_key
-        if hasattr(self, "output_var"):
-            self.output_var.set(LANGUAGE_LABELS.get(target_key, "English"))
+        self.push(output=target_key)
         if update_status:
-            self.route_label.configure(text=self.current_route_status())
+            self.refresh_route()
             self.refresh_privacy_status()
         self.refresh_output_panel()
         self.refresh_defaults_label()
@@ -2116,19 +1692,35 @@ class DictationApp:
         input_label = LANGUAGES.get(self.default_input_language, LANGUAGES["en"])["label"]
         output_label = OUTPUT_TARGETS.get(self.default_output_target, OUTPUT_TARGETS["en"])["label"]
         jira_label = " + JIRA" if self.default_jira_mode else ""
-        self.defaults_label.configure(text=f"Default: {default_mode_label} + {input_label} → {output_label}{jira_label}")
+        self.push(defaults=f"Default: {default_mode_label} + {input_label} → {output_label}{jira_label}")
 
     def idle_button_text(self):
         if self.jira_mode:
-            return "ADD NOTE  ·  JIRA MODE"
+            return "Add note · Jira Mode"
         if self.silence_timeout_seconds() is None:
-            return "PRESS TO TALK  ·  click again to stop"
-        return "PRESS TO TALK  ·  auto-stops on silence"
+            return "Click to talk · click again to stop"
+        return "Click to talk · auto-stops on silence"
 
     def text_provider_short(self):
         return {"openai": "OpenAI", "gemini": "Gemini", "ollama": "Local", "custom": "Custom"}.get(
             self.text_provider, "Cloud"
         )
+
+    def refresh_route(self):
+        polishing = self.polish_same_language and self.input_language == self.output_target
+        uses_text_ai = self.jira_mode or self.input_language != self.output_target or polishing
+        if self.mode.get("backend") == "api":
+            speech = SPEECH_PROVIDER_LABELS.get(self.api_speech_provider(), "OpenAI")
+        else:
+            speech = "Local Whisper"
+        self.push(route={
+            "text": self.current_route_status(),
+            "speech": speech,
+            "text_ai": self.text_provider_short() if uses_text_ai else "",
+            "silence": self.silence_timeout_label(),
+            "style_applies": (not self.jira_mode) and (polishing or self.input_language != self.output_target),
+            "coach": (not self.jira_mode) and self.coach_is_active(),
+        })
 
     def current_route_status(self):
         input_name = LANGUAGES[self.input_language]["name"]
@@ -2181,21 +1773,21 @@ class DictationApp:
         return "slow" if self.text_provider in CLOUD_TEXT_PROVIDERS else "normal"
 
     def refresh_privacy_status(self):
-        if not hasattr(self, "privacy_label"):
-            return
         speech_provider = SPEECH_PROVIDER_LABELS.get(self.api_speech_provider(), "OpenAI")
         if self.mode.get("backend") == "api":
             speech = speech_provider
-            audio_leaves = "Yes"
+            audio_leaves = True
         else:
             speech = "Local Whisper"
-            audio_leaves = "No"
+            audio_leaves = False
         text = self.text_provider_short()
-        ticket_leaves = "No" if self.text_provider in ("ollama", "custom") else "Yes"
-        self.privacy_label.configure(
-            text=f"Privacy: speech={speech} (audio leaves: {audio_leaves}) | text/Jira={text} (ticket text leaves: {ticket_leaves})",
-            text_color=COLOR_OK if audio_leaves == "No" and ticket_leaves == "No" else COLOR_WARN,
-        )
+        ticket_leaves = self.text_provider not in ("ollama", "custom")
+        self.push(privacy={
+            "speech": speech,
+            "audio_leaves": audio_leaves,
+            "text": text,
+            "text_leaves": ticket_leaves,
+        })
 
     def load_jira_history(self):
         if not os.path.isfile(JIRA_HISTORY_FILE):
@@ -2337,6 +1929,7 @@ class DictationApp:
             "jira_profiles": jira_profiles,
             "active_jira_profile": active_jira_profile,
             "update_dismissed_tag": str(settings.get("update_dismissed_tag", "")).strip(),
+            "speech_vocabulary": str(settings.get("speech_vocabulary", "") or "").strip(),
         }
 
     def write_settings(self):
@@ -2370,6 +1963,7 @@ class DictationApp:
             ],
             "active_jira_profile": self.active_jira_profile_id,
             "update_dismissed_tag": self.update_dismissed_tag,
+            "speech_vocabulary": self.speech_vocabulary,
         }
         with open(SETTINGS_FILE, "w", encoding="utf-8") as handle:
             json.dump(settings, handle, indent=2)
@@ -2405,39 +1999,34 @@ class DictationApp:
         if best is None or best[0] <= current:
             return
         _key, tag, url = best
-        self.root.after(0, self._notify_update_available, tag, url)
+        self.after(0, self._notify_update_available, tag, url)
 
     def _notify_update_available(self, tag, url):
+        self.update_url = url
+        self.push(update={"tag": tag, "current": APP_VERSION, "url": url})
         self.update_status(
             f"Update available: {tag} (you're on {APP_VERSION}). Download from GitHub.",
             COLOR_WARN,
         )
         if self.update_dismissed_tag == tag:
             return  # already prompted for this exact version
-        try:
-            open_now = messagebox.askyesno(
-                "BananaPhone update available",
-                f"A newer build is available: {tag}\n"
-                f"You're running {APP_VERSION}.\n\n"
-                "Open the download page now?",
-            )
-        except Exception:
-            open_now = False
-        if open_now:
-            try:
-                webbrowser.open(url)
-            except Exception:
-                pass
-        # Remember this tag so we don't nag on every launch.
+        # Remember this tag so we don't nag on every launch; the banner stays.
         self.update_dismissed_tag = tag
         try:
             self.write_settings()
         except Exception:
             pass
 
+    def open_update_page(self):
+        url = getattr(self, "update_url", None) or GITHUB_RELEASES_PAGE
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
     def save_current_as_default(self):
         self.default_mode_key = self.mode_key
-        self.default_regenerate_style = self.regenerate_var.get()
+        self.default_regenerate_style = self.regenerate_style
         self.default_input_language = self.input_language
         self.default_output_target = self.output_target
         self.default_jira_mode = self.jira_mode
@@ -2458,253 +2047,119 @@ class DictationApp:
         timeout = self.silence_timeout_seconds()
         return "Off" if timeout is None else f"{timeout:.0f}s"
 
-    def open_settings_window(self):
-        if self.is_recording or self.model_loading or self.refreshing_models:
-            return
-
-        dialog = ctk.CTkToplevel(self.root)
-        dialog.title("BananaPhone Settings")
-        dialog.geometry("540x800")
-        dialog.configure(fg_color=COLOR_WINDOW)
-        dialog.transient(self.root)
-        dialog.after(50, dialog.grab_set)
-
-        # Footer is packed first at the bottom so Save/Cancel stay pinned while
-        # the content above scrolls. body is a scrollable frame for small screens.
-        footer = ctk.CTkFrame(dialog, fg_color="transparent")
-        footer.pack(side=tk.BOTTOM, fill=tk.X, padx=22, pady=(0, 16))
-
-        body = ctk.CTkScrollableFrame(dialog, fg_color="transparent")
-        body.pack(fill=tk.BOTH, expand=True, padx=22, pady=(20, 6))
-
-        ctk.CTkLabel(
-            body,
-            text="Silence timeout",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=COLOR_TITLE,
-        ).pack(anchor="w")
-
-        silence_var = tk.StringVar(value=self.silence_timeout_setting)
-        timeout_frame = ctk.CTkFrame(body, fg_color="transparent")
-        timeout_frame.pack(anchor="w", pady=(6, 16))
-        for value in SILENCE_TIMEOUT_OPTIONS:
-            label = "Off" if value == "off" else f"{value}s"
-            ctk.CTkRadioButton(
-                timeout_frame,
-                text=label,
-                value=value,
-                variable=silence_var,
-                font=ctk.CTkFont(size=12),
-                fg_color=BTN_PRIMARY,
-                hover_color=BTN_PRIMARY_HOVER,
-            ).pack(side=tk.LEFT, padx=(0, 14))
-
-        # Empty entry + status line: a detected key (env/settings/chaves.txt)
-        # shows "*****", a blank status means the key is genuinely missing.
-        def build_key_field(title, configured_value, detected_key):
-            ctk.CTkLabel(
-                body,
-                text=title,
-                font=ctk.CTkFont(size=13, weight="bold"),
-                text_color=COLOR_TITLE,
-            ).pack(anchor="w")
-            var = tk.StringVar(value=configured_value)
-            entry = ctk.CTkEntry(
-                body,
-                textvariable=var,
-                show="*",
-                font=ctk.CTkFont(size=12),
-                fg_color=COLOR_FIELD,
-                border_color=COLOR_CARD_BORDER,
-                corner_radius=8,
-            )
-            entry.pack(fill=tk.X, pady=(6, 2))
-            if detected_key:
-                status_text, status_color = "*****  key detected", COLOR_OK
-            else:
-                status_text, status_color = "missing — paste a key", COLOR_WARN
-            ctk.CTkLabel(
-                body,
-                text=status_text,
-                font=ctk.CTkFont(size=11),
-                text_color=status_color,
-            ).pack(anchor="w", pady=(0, 10))
-            return var
-
-        key_var = build_key_field(
-            "OpenAI API key", self.configured_api_key, self.get_openai_api_key()
-        )
-        gemini_key_var = build_key_field(
-            "Gemini API key", self.configured_gemini_key, self.get_gemini_api_key()
-        )
-
-        ctk.CTkLabel(
-            body,
-            text="Keys stored only in ~/.config/bananafone/settings_v2.json. Env and chaves.txt fallback still work.",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_SUBTLE,
-            wraplength=430,
-            justify="left",
-        ).pack(anchor="w", pady=(0, 16))
-
-        # --- AI provider (API speech + translation + Jira) ---------------
-        ctk.CTkLabel(
-            body,
-            text="AI provider  —  API speech, translation & Jira",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=COLOR_TITLE,
-        ).pack(anchor="w")
-
-        provider_var = tk.StringVar(value=TEXT_PROVIDER_LABELS.get(self.text_provider, "OpenAI (cloud)"))
-        model_var = tk.StringVar(value=self.text_model)
-        baseurl_var = tk.StringVar(value=self.text_base_url)
-
-        provider_menu = ctk.CTkOptionMenu(
-            body,
-            variable=provider_var,
-            values=list(TEXT_PROVIDERS.keys()),
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            button_color=BTN_PRIMARY,
-            button_hover_color=BTN_PRIMARY_HOVER,
-            corner_radius=8,
-            dropdown_fg_color=COLOR_CARD,
-            dropdown_hover_color=BTN_PRIMARY,
-        )
-        provider_menu.pack(fill=tk.X, pady=(6, 8))
-
-        # Local quality tier (Ollama only): named presets so a distributed user
-        # never types a model tag. GPU is probed once for an honest recommendation.
-        tier_var = tk.StringVar(
-            value=LOCAL_MODEL_TIERS_BY_ID[self.local_model_tier]["label"]
-        )
+    # ---------------------------------------------------- settings (web sheet)
+    def settings_snapshot(self):
         gpu_present, gpu_name = (
             detect_local_gpu() if base_url_is_local(self.text_base_url) else (False, "")
         )
-        tier_menu = ctk.CTkOptionMenu(
-            body,
-            variable=tier_var,
-            values=[t["label"] for t in LOCAL_MODEL_TIERS],
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            button_color=BTN_PRIMARY,
-            button_hover_color=BTN_PRIMARY_HOVER,
-            corner_radius=8,
-            dropdown_fg_color=COLOR_CARD,
-            dropdown_hover_color=BTN_PRIMARY,
+        return {
+            "silence": self.silence_timeout_setting,
+            "silence_options": list(SILENCE_TIMEOUT_OPTIONS),
+            "openai_key": self.configured_api_key,
+            "openai_detected": bool(self.get_openai_api_key()),
+            "gemini_key": self.configured_gemini_key,
+            "gemini_detected": bool(self.get_gemini_api_key()),
+            "provider": self.text_provider,
+            "providers": [{"key": v, "label": k} for k, v in TEXT_PROVIDERS.items()],
+            "provider_hints": PROVIDER_HINTS,
+            "default_model": PROVIDER_DEFAULT_MODEL,
+            "default_base_url": PROVIDER_DEFAULT_BASE_URL,
+            "model": self.text_model,
+            "base_url": self.text_base_url,
+            "tier": self.local_model_tier,
+            "tiers": LOCAL_MODEL_TIERS,
+            "gpu": {"present": gpu_present, "name": gpu_name},
+            "jira_status": self.jira_instructions_status(),
+            "native_language": self.native_language,
+            "languages": [{"key": v, "label": k} for k, v in LANGUAGE_CHOICES.items()],
+            "coach_mode": self.coach_mode,
+            "coach_modes": list(COACH_MODES),
+            "polish": self.polish_same_language,
+            "coach": self.english_coach,
+            "auto_generate": self.jira_auto_generate,
+            "trigger": self.dictate_jira_trigger_enabled,
+            "trigger_phrases": self.dictate_jira_trigger_phrases,
+            "vocabulary": self.speech_vocabulary,
+            "busy": bool(self.is_recording or self.model_loading or self.refreshing_models),
+        }
+
+    def save_settings_from_ui(self, data):
+        if self.is_recording or self.model_loading or self.refreshing_models:
+            self.update_status("Busy - settings not saved. Try again in a moment.", COLOR_WARN)
+            return
+        data = data or {}
+        silence = str(data.get("silence", self.silence_timeout_setting))
+        if silence in SILENCE_TIMEOUT_OPTIONS:
+            self.silence_timeout_setting = silence
+        self.polish_same_language = bool(data.get("polish", self.polish_same_language))
+        self.english_coach = bool(data.get("coach", self.english_coach))
+        if data.get("native_language") in LANGUAGES:
+            self.native_language = data["native_language"]
+        if data.get("coach_mode") in COACH_MODES:
+            self.coach_mode = data["coach_mode"]
+        self.jira_auto_generate = bool(data.get("auto_generate", self.jira_auto_generate))
+        self.dictate_jira_trigger_enabled = bool(data.get("trigger", self.dictate_jira_trigger_enabled))
+        self.dictate_jira_trigger_phrases = (
+            str(data.get("trigger_phrases", "") or "").strip() or DEFAULT_DICTATE_JIRA_TRIGGERS
         )
-        tier_hint = ctk.CTkLabel(
-            body, text="", font=ctk.CTkFont(size=11), text_color=COLOR_MUTED,
-            wraplength=430, justify="left", anchor="w",
+        self.speech_vocabulary = " ".join(str(data.get("vocabulary", "") or "").split())[:1500]
+        self.configured_api_key = str(data.get("openai_key", "") or "").strip()
+        self.configured_gemini_key = str(data.get("gemini_key", "") or "").strip()
+        provider = data.get("provider")
+        self.text_provider = provider if provider in PROVIDER_DEFAULT_MODEL else "openai"
+        tier = data.get("tier")
+        self.local_model_tier = tier if tier in LOCAL_MODEL_TIERS_BY_ID else DEFAULT_LOCAL_MODEL_TIER
+        if self.text_provider == "ollama" and self.local_model_tier != "custom":
+            # Preset tier owns the model tag.
+            self.text_model = LOCAL_MODEL_TIERS_BY_ID[self.local_model_tier]["model"]
+        else:
+            self.text_model = str(data.get("model", "") or "").strip() or PROVIDER_DEFAULT_MODEL.get(
+                self.text_provider, DEFAULT_OPENAI_TEXT_MODEL
+            )
+        self.text_base_url = str(data.get("base_url", "") or "").strip() or PROVIDER_DEFAULT_BASE_URL.get(
+            self.text_provider, DEFAULT_OPENAI_BASE_URL
         )
+        self.write_settings()
+        self.refresh_route()
+        self.refresh_privacy_status()
+        self.refresh_cache_status()
+        self.refresh_output_panel()
+        self.set_hold_button_idle()
+        self.update_status("Settings saved.", COLOR_OK)
+        # If the text provider changed local<->cloud, re-resolve Dictate so
+        # the speech path matches (local Whisper offline vs cloud STT).
+        if not self.jira_mode and self.mode_key in ("slow", "normal"):
+            target = self.dictate_speech_mode()
+            if target != self.mode_key:
+                self.select_mode(target)
+                return
+        if self.jira_mode and self.mode_key != self.jira_speech_mode():
+            self.select_mode(self.jira_speech_mode())
+            return
+        if self.mode.get("backend") == "api" and self.model is None:
+            self.ensure_model_loaded_async(self.mode_key)
 
-        # Free-text Model field — for cloud providers, a custom endpoint, or the
-        # "Custom model…" tier. Hidden when a preset tier owns the model tag.
-        model_row = ctk.CTkFrame(body, fg_color="transparent")
-        ctk.CTkLabel(
-            model_row, text="Model", font=ctk.CTkFont(size=11), text_color=COLOR_MUTED
-        ).pack(anchor="w")
-        model_entry = ctk.CTkEntry(
-            model_row,
-            textvariable=model_var,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            border_color=COLOR_CARD_BORDER,
-            corner_radius=8,
+    def settings_values(self, data):
+        data = data or {}
+        provider_key = data.get("provider") if data.get("provider") in PROVIDER_DEFAULT_MODEL else "openai"
+        model = str(data.get("model", "") or "").strip()
+        base_url = str(data.get("base_url", "") or "").strip() or PROVIDER_DEFAULT_BASE_URL.get(
+            provider_key, DEFAULT_OPENAI_BASE_URL
         )
-        model_entry.pack(fill=tk.X, pady=(2, 6))
+        if provider_key == "gemini":
+            api_key = str(data.get("gemini_key", "") or "").strip() or (self.get_gemini_api_key() or "")
+        else:
+            api_key = str(data.get("openai_key", "") or "").strip() or (self.get_openai_api_key() or "")
+        return provider_key, model, base_url, api_key
 
-        # Placement (and visibility) for server_label/baseurl_entry is owned by
-        # update_model_widgets — hidden for local preset tiers (localhost implied).
-        server_label = ctk.CTkLabel(
-            body, text="Server URL", font=ctk.CTkFont(size=11), text_color=COLOR_MUTED
-        )
-        baseurl_entry = ctk.CTkEntry(
-            body,
-            textvariable=baseurl_var,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            border_color=COLOR_CARD_BORDER,
-            corner_radius=8,
-        )
+    def start_settings_test(self, data):
+        provider_key, model, base_url, api_key = self.settings_values(data)
+        model = model or PROVIDER_DEFAULT_MODEL.get(provider_key, DEFAULT_OPENAI_TEXT_MODEL)
 
-        def refresh_tier_hint():
-            tier = LOCAL_MODEL_TIER_BY_LABEL.get(tier_var.get(), LOCAL_MODEL_TIERS[0])
-            text = f"{tier['size']} · {tier['note']}" if tier["size"] else tier["note"]
-            # GPU note only matters for the 14B tier — 7B runs anywhere.
-            if tier["id"] == "quality":
-                if base_url_is_local(baseurl_var.get()):
-                    if gpu_present:
-                        text += f"\nGPU detected ({gpu_name}) — this runs fast."
-                    else:
-                        text += ("\nNo GPU detected — this will be very slow on CPU; "
-                                 "the 7B tier is recommended instead.")
-                else:
-                    text += "\nRemote server — make sure it has a GPU for this tier."
-            tier_hint.configure(text=text)
+        def finish(message, color):
+            self.push(settings_test={"text": message, "tone": COLOR_TONES.get(color, "plain"), "busy": False})
 
-        def update_model_widgets(provider_key):
-            for w in (tier_menu, tier_hint, model_row, server_label, baseurl_entry):
-                w.pack_forget()
-            show_server = True
-            if provider_key == "ollama":
-                tier_menu.pack(fill=tk.X, pady=(0, 2), before=test_row)
-                tier_hint.pack(fill=tk.X, pady=(0, 8), before=test_row)
-                tier = LOCAL_MODEL_TIER_BY_LABEL.get(tier_var.get(), LOCAL_MODEL_TIERS[0])
-                if tier["id"] == "custom":
-                    model_row.pack(fill=tk.X, before=test_row)
-                else:
-                    # localhost is implied for a preset local tier — no boilerplate.
-                    show_server = not base_url_is_local(baseurl_var.get())
-                refresh_tier_hint()
-            else:
-                # Cloud / custom endpoint: plain model field, no tier.
-                model_row.pack(fill=tk.X, before=test_row)
-            if show_server:
-                server_label.pack(anchor="w", before=test_row)
-                baseurl_entry.pack(fill=tk.X, pady=(2, 6), before=test_row)
-
-        def on_tier_change(label):
-            tier = LOCAL_MODEL_TIER_BY_LABEL.get(label, LOCAL_MODEL_TIERS[0])
-            if tier["model"]:
-                model_var.set(tier["model"])
-            update_model_widgets("ollama")
-
-        tier_menu.configure(command=on_tier_change)
-
-        # --- Test connection (uses the dialog's current, unsaved values) -----
-        test_row = ctk.CTkFrame(body, fg_color="transparent")
-        test_row.pack(fill=tk.X, pady=(0, 10))
-        test_button = ctk.CTkButton(
-            test_row,
-            text="Test connection",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=32,
-            corner_radius=10,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-        )
-        test_button.pack(side=tk.LEFT)
-        test_status = ctk.CTkLabel(
-            test_row,
-            text="",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_MUTED,
-            wraplength=300,
-            justify="left",
-        )
-        test_status.pack(side=tk.LEFT, padx=(10, 0))
-
-        def set_test_status(message, color):
-            if test_status.winfo_exists():
-                test_status.configure(text=message, text_color=color)
-
-        def finish_test(message, color):
-            set_test_status(message, color)
-            if test_button.winfo_exists():
-                test_button.configure(state="normal", text="Test connection")
-
-        def test_worker(provider_key, model, base_url, api_key):
+        def worker():
             try:
                 started = time.time()
                 payload = {
@@ -2719,97 +2174,45 @@ class DictationApp:
                     payload["keep_alive"] = "60s"
                 else:
                     if not api_key:
-                        self.root.after(0, finish_test, "No API key set for this provider.", COLOR_ERROR)
+                        finish("No API key set for this provider.", COLOR_ERROR)
                         return
                     headers["Authorization"] = f"Bearer {api_key}"
-                url = base_url.rstrip("/") + "/chat/completions"
                 request = urllib.request.Request(
-                    url,
+                    base_url.rstrip("/") + "/chat/completions",
                     data=json.dumps(payload).encode("utf-8"),
                     method="POST",
                     headers=headers,
                 )
                 with urllib.request.urlopen(request, timeout=20) as response:
                     json.loads(response.read().decode("utf-8"))
-                elapsed = time.time() - started
-                self.root.after(0, finish_test, f"OK — {model} replied in {elapsed:.1f}s.", COLOR_OK)
+                finish(f"OK — {model} replied in {time.time() - started:.1f}s.", COLOR_OK)
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")
-                self.root.after(0, finish_test, self.humanize_api_error(exc.code, detail), COLOR_ERROR)
+                finish(self.humanize_api_error(exc.code, detail), COLOR_ERROR)
             except urllib.error.URLError as exc:
-                self.root.after(0, finish_test, f"Unreachable: {exc.reason}", COLOR_ERROR)
+                finish(f"Unreachable: {exc.reason}", COLOR_ERROR)
             except Exception as exc:
-                self.root.after(0, finish_test, f"Failed: {str(exc)[:80]}", COLOR_ERROR)
+                finish(f"Failed: {str(exc)[:80]}", COLOR_ERROR)
 
-        def start_test():
-            provider_key = TEXT_PROVIDERS.get(provider_var.get(), "openai")
-            model = model_var.get().strip() or PROVIDER_DEFAULT_MODEL.get(provider_key, DEFAULT_OPENAI_TEXT_MODEL)
-            base_url = baseurl_var.get().strip() or PROVIDER_DEFAULT_BASE_URL.get(provider_key, DEFAULT_OPENAI_BASE_URL)
-            if provider_key == "gemini":
-                api_key = gemini_key_var.get().strip() or (self.get_gemini_api_key() or "")
-            else:
-                api_key = key_var.get().strip() or (self.get_openai_api_key() or "")
-            test_button.configure(state="disabled", text="Testing...")
-            set_test_status("Contacting provider...", COLOR_WARN)
-            threading.Thread(target=test_worker, args=(provider_key, model, base_url, api_key), daemon=True).start()
+        self.push(settings_test={"text": "Contacting provider...", "tone": "warn", "busy": True})
+        threading.Thread(target=worker, daemon=True).start()
 
-        test_button.configure(command=start_test)
+    def start_offline_download(self, data):
+        provider_key, model, base_url, _api_key = self.settings_values(data)
+        if provider_key == "ollama" and data.get("tier") in LOCAL_MODEL_TIERS_BY_ID:
+            model = LOCAL_MODEL_TIERS_BY_ID[data["tier"]]["model"] or model
+        if provider_key == "ollama" and not model:
+            self.push(settings_pull={"text": "Set a model name first.", "tone": "warn", "busy": False})
+            return
 
-        local_model_hint = ctk.CTkLabel(
-            body,
-            text=(
-                "Ollama (local): pick the model above, then click Download offline models. "
-                "This downloads BOTH the local Whisper speech models and the Ollama LLM, so the "
-                "whole flow runs with zero cloud calls. If Ollama isn't installed, the app offers "
-                "to install it for you (you approve a system prompt), starts it, then pulls the "
-                "model. No API key; the LLM is freed from RAM after each call. With a local "
-                "provider selected, Dictate and Jira both use local Whisper — offline is offline. "
-                "Ollama can run on this machine or a server (set the Server URL)."
-            ),
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_SUBTLE,
-            wraplength=460,
-            justify="left",
-        )
-        local_model_hint.pack(anchor="w", pady=(0, 16))
+        def set_status(message, color, progress=None, busy=True):
+            patch = {"text": message, "tone": COLOR_TONES.get(color, "plain"), "busy": busy}
+            if progress is not None:
+                patch["progress"] = max(0.0, min(1.0, float(progress)))
+            self.push(settings_pull=patch)
 
-        local_model_row = ctk.CTkFrame(body, fg_color="transparent")
-        pull_button = ctk.CTkButton(
-            local_model_row,
-            text="Download offline models",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=32,
-            corner_radius=10,
-            fg_color=BTN_PRIMARY,
-            hover_color=BTN_PRIMARY_HOVER,
-        )
-        pull_button.pack(side=tk.LEFT)
-        pull_status = ctk.CTkLabel(
-            local_model_row,
-            text="",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_MUTED,
-            wraplength=300,
-            justify="left",
-        )
-        pull_status.pack(side=tk.LEFT, padx=(10, 0))
-
-        pull_progress = ctk.CTkProgressBar(body, height=10, corner_radius=6)
-        pull_progress.set(0.0)
-
-        def set_progress(fraction):
-            # fraction None -> hide the bar; otherwise show it clamped to [0,1].
-            if not pull_progress.winfo_exists():
-                return
-            if fraction is None:
-                pull_progress.pack_forget()
-                return
-            if not pull_progress.winfo_ismapped():
-                try:
-                    pull_progress.pack(fill="x", pady=(8, 0), after=local_model_row)
-                except Exception:
-                    pull_progress.pack(fill="x", pady=(8, 0))
-            pull_progress.set(max(0.0, min(1.0, float(fraction))))
+        def finish(message, color):
+            set_status(message, color, busy=False)
 
         def ollama_root_from(base):
             base = base.strip().rstrip("/")
@@ -2819,30 +2222,17 @@ class DictationApp:
 
         def reachable(root_url):
             try:
-                urllib.request.urlopen(
-                    urllib.request.Request(root_url + "/api/tags"), timeout=3
-                ).read()
+                urllib.request.urlopen(urllib.request.Request(root_url + "/api/tags"), timeout=3).read()
                 return True
             except Exception:
                 return False
 
-        def set_status(message, color):
-            if pull_status.winfo_exists():
-                pull_status.configure(text=message, text_color=color)
-
-        def finish_pull(message, color):
-            set_status(message, color)
-            set_progress(None)
-            if pull_button.winfo_exists():
-                pull_button.configure(state="normal", text="Download offline models")
-
         def do_pull(root_url, model):
             # Streams `ollama pull` over the local daemon API. No privilege needed.
             try:
-                data = json.dumps({"name": model}).encode("utf-8")
                 request = urllib.request.Request(
                     root_url + "/api/pull",
-                    data=data,
+                    data=json.dumps({"name": model}).encode("utf-8"),
                     method="POST",
                     headers={"Content-Type": "application/json"},
                 )
@@ -2856,20 +2246,18 @@ class DictationApp:
                         except json.JSONDecodeError:
                             continue
                         if obj.get("error"):
-                            self.root.after(0, finish_pull, f"Pull error: {str(obj['error'])[:80]}", COLOR_ERROR)
+                            finish(f"Pull error: {str(obj['error'])[:80]}", COLOR_ERROR)
                             return
                         status = obj.get("status", "")
                         total = obj.get("total")
                         completed = obj.get("completed")
                         if total and completed:
-                            msg = f"{status} {completed * 100 / total:.0f}%"
-                            self.root.after(0, set_progress, completed / total)
+                            set_status(f"{status} {completed * 100 / total:.0f}%", COLOR_INFO, completed / total)
                         else:
-                            msg = status
-                        self.root.after(0, set_status, msg, COLOR_INFO)
-                self.root.after(0, finish_pull, f"Model '{model}' ready.", COLOR_OK)
+                            set_status(status, COLOR_INFO)
+                finish(f"Model '{model}' ready.", COLOR_OK)
             except Exception as exc:
-                self.root.after(0, finish_pull, f"Pull failed: {str(exc)[:80]}", COLOR_ERROR)
+                finish(f"Pull failed: {str(exc)[:80]}", COLOR_ERROR)
 
         def wait_until_reachable(root_url, attempts=30, delay=1.0):
             for _ in range(attempts):
@@ -2880,8 +2268,6 @@ class DictationApp:
 
         def ensure_serving(root_url):
             # Best-effort: binary present but daemon down -> launch it detached.
-            # find_ollama_binary() covers the default Windows/macOS install
-            # locations that aren't on PATH yet right after a fresh install.
             if reachable(root_url):
                 return
             binary = find_ollama_binary()
@@ -2899,7 +2285,6 @@ class DictationApp:
                 pass
 
         def install_ollama_cmd():
-            # Platform-specific elevated install. None = can't auto-install here.
             system = platform.system()
             if system == "Windows":
                 if shutil.which("winget"):
@@ -2918,112 +2303,66 @@ class DictationApp:
         def install_worker(root_url, model):
             cmd = install_ollama_cmd()
             if cmd is None:
-                self.root.after(0, finish_pull,
-                                "Can't auto-install here. Get Ollama from ollama.com, then click again.",
-                                COLOR_ERROR)
+                finish("Can't auto-install here. Get Ollama from ollama.com, then click again.", COLOR_ERROR)
                 return
-            self.root.after(0, set_status, "Installing Ollama runtime (approve the prompt)...", COLOR_WARN)
+            set_status("Installing Ollama runtime (approve the prompt)...", COLOR_WARN)
             try:
                 result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
             except Exception as exc:
-                self.root.after(0, finish_pull, f"Install failed: {str(exc)[:80]}", COLOR_ERROR)
+                finish(f"Install failed: {str(exc)[:80]}", COLOR_ERROR)
                 return
             if result.returncode != 0:
                 detail = (result.stderr or result.stdout or "").strip().replace("\n", " ")
-                self.root.after(0, finish_pull, f"Install failed: {detail[:80] or 'see logs'}", COLOR_ERROR)
+                finish(f"Install failed: {detail[:80] or 'see logs'}", COLOR_ERROR)
                 return
-            # Linux installer starts the systemd service; Windows auto-starts,
-            # but the daemon/PATH can lag well past the installer exit -- poll
-            # patiently (and keep nudging `serve`) so the pull isn't skipped.
-            self.root.after(0, set_status, "Starting Ollama (first run can take a minute)...", COLOR_WARN)
+            set_status("Starting Ollama (first run can take a minute)...", COLOR_WARN)
             for _ in range(6):
                 ensure_serving(root_url)
                 if wait_until_reachable(root_url, attempts=15, delay=1.0):
                     do_pull(root_url, model)
                     return
-            self.root.after(0, finish_pull,
-                            "Ollama installed but not responding yet. Start it, then click again.",
-                            COLOR_ERROR)
+            finish("Ollama installed but not responding yet. Start it, then click again.", COLOR_ERROR)
 
         def start_worker(root_url, model):
-            # Daemon installed but not reachable: bring it up, then pull. The
-            # cold start (especially the Windows service) can take a while, so
-            # retry the launch+poll loop instead of giving up after one pass.
-            self.root.after(0, set_status, "Starting Ollama...", COLOR_WARN)
+            set_status("Starting Ollama...", COLOR_WARN)
             for _ in range(4):
                 ensure_serving(root_url)
                 if wait_until_reachable(root_url, attempts=15, delay=1.0):
                     do_pull(root_url, model)
                     return
-            self.root.after(0, finish_pull,
-                            "Ollama is installed but won't start. Start it manually, then click again.",
-                            COLOR_ERROR)
+            finish("Ollama is installed but won't start. Start it manually, then click again.", COLOR_ERROR)
 
         def prompt_install(root_url, model):
-            elevation = (
-                "." if platform.system() == "Windows"
-                else " and may ask for your password."
-            )
-            ok = messagebox.askyesno(
+            elevation = "." if platform.system() == "Windows" else " and may ask for your password."
+            ok = self.confirm(
                 "Install Ollama runtime?",
                 "Ollama is not installed. Install it now to run the text model fully offline?\n\n"
                 "This downloads and installs the Ollama runtime" + elevation + "\n\n"
                 "The app keeps working in Cloud/API mode if you decline.",
-                parent=dialog,
             )
             if not ok:
-                finish_pull("Skipped. Cloud/API mode still works.", COLOR_MUTED)
+                finish("Skipped. Cloud/API mode still works.", COLOR_MUTED)
                 return
-            threading.Thread(target=install_worker, args=(root_url, model), daemon=True).start()
+            install_worker(root_url, model)
 
-        def after_preflight(state, root_url, model):
-            if state == "reachable":
-                threading.Thread(target=do_pull, args=(root_url, model), daemon=True).start()
-            elif state == "installed_stopped":
-                threading.Thread(target=start_worker, args=(root_url, model), daemon=True).start()
-            else:  # missing
-                prompt_install(root_url, model)
-
-        def preflight_worker(root_url, model):
-            if reachable(root_url):
-                state = "reachable"
-            elif find_ollama_binary():
-                state = "installed_stopped"
-            else:
-                state = "missing"
-            self.root.after(0, after_preflight, state, root_url, model)
-
-        def download_offline_worker(root_url, model, provider_key):
-            # Whisper is the speech half and applies to any local provider.
-            # The Ollama LLM pull only runs for the Ollama provider; a custom
-            # OpenAI-compatible endpoint isn't necessarily Ollama, so we stop
-            # after the speech model.
-            # faster-whisper downloads silently with no callback, so the UI used
-            # to freeze on a dead label for the whole ~1.5GB pull. We poll the HF
-            # cache dir size in a side thread to drive a real progress bar/MB
-            # readout while WhisperModel(...) blocks fetching the weights.
+        def download_worker(root_url, model):
+            # faster-whisper downloads silently with no callback, so the cache
+            # dir size is polled to drive a real progress bar / MB readout.
             whisper_done = threading.Event()
 
-            def whisper_progress_watcher():
+            def watcher():
                 expected = WHISPER_MEDIUM_EXPECTED_BYTES
                 while not whisper_done.wait(0.5):
                     got = dir_size_bytes(WHISPER_MEDIUM_CACHE_DIR)
-                    mb = got // (1024 * 1024)
                     frac = min(got / expected, 0.99) if expected else 0.0
-                    self.root.after(
-                        0, set_status,
-                        f"Downloading speech model (Whisper medium)... {mb} MB", COLOR_INFO,
+                    set_status(
+                        f"Downloading speech model (Whisper medium)... {got // (1024 * 1024)} MB",
+                        COLOR_INFO, frac,
                     )
-                    self.root.after(0, set_progress, frac)
 
             try:
-                # Only 'medium' is reachable in the UI (Dictate/Jira both resolve
-                # to the "normal" engine). 'small' (Fast) isn't exposed, so we skip
-                # ~480MB of dead weight.
-                self.root.after(0, set_status, "Downloading speech model (Whisper medium)...", COLOR_INFO)
-                self.root.after(0, set_progress, 0.0)
-                watcher = threading.Thread(target=whisper_progress_watcher, daemon=True)
-                watcher.start()
+                set_status("Downloading speech model (Whisper medium)...", COLOR_INFO, 0.0)
+                threading.Thread(target=watcher, daemon=True).start()
                 try:
                     WhisperModel(
                         "medium",
@@ -3035,303 +2374,54 @@ class DictationApp:
                 finally:
                     whisper_done.set()
             except Exception as exc:
-                self.root.after(0, finish_pull, f"Whisper download failed: {str(exc)[:80]}", COLOR_ERROR)
+                finish(f"Whisper download failed: {str(exc)[:80]}", COLOR_ERROR)
                 return
-            self.root.after(0, set_progress, 1.0)
-            self.root.after(0, self.refresh_cache_status)
+            set_status("Speech model ready.", COLOR_INFO, 1.0)
+            self.after(0, self.refresh_cache_status)
             if provider_key != "ollama":
                 # Custom endpoint: speech is local, the LLM lives on that server.
-                self.root.after(0, finish_pull, "Speech model ready (local Whisper).", COLOR_OK)
+                finish("Speech model ready (local Whisper).", COLOR_OK)
                 return
-            self.root.after(0, set_status, "Speech model ready. Checking Ollama...", COLOR_INFO)
-            preflight_worker(root_url, model)
-
-        def start_pull():
-            provider_key = TEXT_PROVIDERS.get(provider_var.get(), "openai")
-            model = model_var.get().strip()
-            if provider_key == "ollama" and not model:
-                pull_status.configure(text="Set a model name first.", text_color=COLOR_WARN)
-                return
-            root_url = ollama_root_from(baseurl_var.get())
-            pull_button.configure(state="disabled", text="Working...")
-            pull_status.configure(text="Downloading speech model...", text_color=COLOR_WARN)
-            threading.Thread(
-                target=download_offline_worker, args=(root_url, model, provider_key), daemon=True
-            ).start()
-
-        pull_button.configure(command=start_pull)
-
-        PROVIDER_HINTS = {
-            "openai": (
-                "OpenAI (cloud): translation, Jira and Dictate transcription all run on OpenAI's "
-                "API. Needs the OpenAI API key above. Fastest and highest fidelity, but audio and "
-                "ticket text leave this machine."
-            ),
-            "gemini": (
-                "Gemini (cloud / Google): translation and Jira run on Google's Gemini, and Dictate "
-                "transcription also goes to Gemini. Needs the Gemini API key above. Audio and "
-                "ticket text leave this machine."
-            ),
-            "ollama": (
-                "Ollama (local): pick the model above, then click Download offline models. This "
-                "downloads BOTH the local Whisper speech model and the Ollama LLM, so the whole "
-                "flow runs with zero cloud calls. If Ollama isn't installed, the app offers to "
-                "install it for you (you approve a system prompt), starts it, then pulls the model. "
-                "No API key; the LLM is freed from RAM after each call. Dictate and Jira both use "
-                "local Whisper — offline is offline. Ollama can run on this machine or a server "
-                "(set the Server URL)."
-            ),
-            "custom": (
-                "Custom (OpenAI-compatible): point Model + Server URL at any OpenAI-compatible "
-                "endpoint (LM Studio, llama.cpp, a remote vLLM). Speech uses local Whisper, so "
-                "audio stays on this machine — click Download offline models to fetch the Whisper "
-                "model (the text LLM lives on your endpoint). A cloud endpoint may still need an "
-                "API key for the text model."
-            ),
-        }
-
-        def update_local_row(provider_key):
-            local_model_hint.configure(
-                text=PROVIDER_HINTS.get(provider_key, PROVIDER_HINTS["openai"])
-            )
-            # Local providers keep speech on-device, so the Whisper download is
-            # relevant; for Ollama it also pulls the LLM, for custom it's Whisper only.
-            if provider_key in ("ollama", "custom"):
-                local_model_row.pack(anchor="w", pady=(0, 16), before=local_model_hint)
+            set_status("Speech model ready. Checking Ollama...", COLOR_INFO)
+            if reachable(root_url):
+                do_pull(root_url, model)
+            elif find_ollama_binary():
+                start_worker(root_url, model)
             else:
-                local_model_row.pack_forget()
+                prompt_install(root_url, model)
 
-        def on_provider_change(label):
-            key = TEXT_PROVIDERS.get(label, "openai")
-            baseurl_var.set(PROVIDER_DEFAULT_BASE_URL.get(key, DEFAULT_OPENAI_BASE_URL))
-            if key == "ollama":
-                # Tier owns the model tag (unless the Custom tier is selected).
-                tier = LOCAL_MODEL_TIER_BY_LABEL.get(tier_var.get(), LOCAL_MODEL_TIERS[0])
-                model_var.set(tier["model"] or model_var.get())
-            else:
-                model_var.set(PROVIDER_DEFAULT_MODEL.get(key, DEFAULT_OPENAI_TEXT_MODEL))
-            update_local_row(key)
-            update_model_widgets(key)
+        root_url = ollama_root_from(base_url)
+        set_status("Downloading speech model...", COLOR_WARN, 0.0)
+        threading.Thread(target=download_worker, args=(root_url, model), daemon=True).start()
 
-        provider_menu.configure(command=on_provider_change)
-        update_local_row(self.text_provider)
-        update_model_widgets(self.text_provider)
+    def confirm(self, title, message):
+        """Blocking yes/no from a worker thread (never call on the UI loop)."""
+        if self.window is None:
+            return False
+        try:
+            return bool(self.window.create_confirmation_dialog(title, message))
+        except Exception:
+            self.log_exception("confirmation dialog failed")
+            return False
 
-        ctk.CTkLabel(
-            body,
-            text="Jira behavior",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=COLOR_TITLE,
-        ).pack(anchor="w")
-
-        jira_row = ctk.CTkFrame(body, fg_color="transparent")
-        jira_row.pack(fill=tk.X, pady=(6, 16))
-        ctk.CTkButton(
-            jira_row,
-            text="Jira Extra Instructions...",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=32,
-            corner_radius=10,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=self.open_jira_instructions_window,
-        ).pack(side=tk.LEFT)
-        self.jira_instructions_status_label = ctk.CTkLabel(
-            jira_row,
-            text=self.jira_instructions_status(),
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_MUTED,
-        )
-        self.jira_instructions_status_label.pack(side=tk.LEFT, padx=(10, 0))
-
-        native_row = ctk.CTkFrame(body, fg_color="transparent")
-        native_row.pack(fill=tk.X, pady=(0, 4))
-        ctk.CTkLabel(
-            native_row,
-            text="My first language (never coached; tips are written in it)",
-            text_color=COLOR_TITLE,
-            font=ctk.CTkFont(size=12),
-        ).pack(side=tk.LEFT)
-        native_var = tk.StringVar(value=LANGUAGE_LABELS.get(self.native_language, "English"))
-        ctk.CTkOptionMenu(
-            native_row,
-            variable=native_var,
-            values=list(LANGUAGE_CHOICES.keys()),
-            width=140,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            button_color=BTN_NEUTRAL,
-            button_hover_color=BTN_NEUTRAL_HOVER,
-            corner_radius=8,
-        ).pack(side=tk.RIGHT)
-
-        coach_mode_row = ctk.CTkFrame(body, fg_color="transparent")
-        coach_mode_row.pack(fill=tk.X, pady=(0, 4))
-        ctk.CTkLabel(
-            coach_mode_row,
-            text="Coach detail (Simple = one correction, a few words)",
-            text_color=COLOR_TITLE,
-            font=ctk.CTkFont(size=12),
-        ).pack(side=tk.LEFT)
-        coach_mode_var = tk.StringVar(value=self.coach_mode)
-        ctk.CTkOptionMenu(
-            coach_mode_row,
-            variable=coach_mode_var,
-            values=list(COACH_MODES),
-            width=140,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            button_color=BTN_NEUTRAL,
-            button_hover_color=BTN_NEUTRAL_HOVER,
-            corner_radius=8,
-        ).pack(side=tk.RIGHT)
-
-        polish_var = tk.BooleanVar(value=self.polish_same_language)
-        polish_row = ctk.CTkFrame(body, fg_color="transparent")
-        polish_row.pack(fill=tk.X, pady=(0, 4))
-        ctk.CTkCheckBox(
-            polish_row,
-            text="Polish same-language dictation (EN \u2192 EN rewritten as professional prose)",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TITLE,
-            variable=polish_var,
-        ).pack(side=tk.LEFT)
-
-        coach_var = tk.BooleanVar(value=self.english_coach)
-        coach_row = ctk.CTkFrame(body, fg_color="transparent")
-        coach_row.pack(fill=tk.X, pady=(0, 16))
-        ctk.CTkCheckBox(
-            coach_row,
-            text="Coach: correct the English/Spanish you speak (never touches the clipboard)",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TITLE,
-            variable=coach_var,
-        ).pack(side=tk.LEFT)
-
-        auto_generate_var = tk.BooleanVar(value=self.jira_auto_generate)
-        auto_generate_row = ctk.CTkFrame(body, fg_color="transparent")
-        auto_generate_row.pack(fill=tk.X, pady=(0, 16))
-        ctk.CTkCheckBox(
-            auto_generate_row,
-            text="Auto-generate after each dictation (no Generate Jira click)",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TITLE,
-            variable=auto_generate_var,
-        ).pack(side=tk.LEFT)
-
-        trigger_var = tk.BooleanVar(value=self.dictate_jira_trigger_enabled)
-        trigger_row = ctk.CTkFrame(body, fg_color="transparent")
-        trigger_row.pack(fill=tk.X, pady=(0, 4))
-        ctk.CTkCheckBox(
-            trigger_row,
-            text="Dictate: closing phrase sends the transcript straight to Jira",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TITLE,
-            variable=trigger_var,
-        ).pack(side=tk.LEFT)
-
-        trigger_phrases_var = tk.StringVar(value=self.dictate_jira_trigger_phrases)
-        ctk.CTkEntry(
-            body,
-            textvariable=trigger_phrases_var,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            border_color=COLOR_CARD_BORDER,
-            corner_radius=8,
-        ).pack(fill=tk.X, pady=(0, 2))
-        ctk.CTkLabel(
-            body,
-            text="Trigger phrases, comma separated. Also on the \u2192 JIRA button and Ctrl+Shift+J.",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_MUTED,
-        ).pack(anchor="w", pady=(0, 16))
-
-        buttons = ctk.CTkFrame(footer, fg_color="transparent")
-        buttons.pack(side=tk.RIGHT)
-
-        def save_settings():
-            self.silence_timeout_setting = silence_var.get()
-            self.polish_same_language = polish_var.get()
-            self.english_coach = coach_var.get()
-            self.native_language = LANGUAGE_CHOICES.get(native_var.get(), self.native_language)
-            if coach_mode_var.get() in COACH_MODES:
-                self.coach_mode = coach_mode_var.get()
-            self.jira_auto_generate = auto_generate_var.get()
-            self.dictate_jira_trigger_enabled = trigger_var.get()
-            self.dictate_jira_trigger_phrases = (
-                trigger_phrases_var.get().strip() or DEFAULT_DICTATE_JIRA_TRIGGERS
-            )
-            self.configured_api_key = key_var.get().strip()
-            self.configured_gemini_key = gemini_key_var.get().strip()
-            self.text_provider = TEXT_PROVIDERS.get(provider_var.get(), "openai")
-            self.local_model_tier = LOCAL_MODEL_TIER_BY_LABEL.get(
-                tier_var.get(), LOCAL_MODEL_TIERS[0]
-            )["id"]
-            if self.text_provider == "ollama" and self.local_model_tier != "custom":
-                # Preset tier owns the model tag.
-                self.text_model = LOCAL_MODEL_TIERS_BY_ID[self.local_model_tier]["model"]
-            else:
-                self.text_model = model_var.get().strip() or PROVIDER_DEFAULT_MODEL.get(
-                    self.text_provider, DEFAULT_OPENAI_TEXT_MODEL
-                )
-            self.text_base_url = baseurl_var.get().strip() or PROVIDER_DEFAULT_BASE_URL.get(
-                self.text_provider, DEFAULT_OPENAI_BASE_URL
-            )
-            self.write_settings()
-            self.route_label.configure(text=self.current_route_status())
-            self.refresh_privacy_status()
-            self.refresh_cache_status()
-            self.refresh_output_panel()
-            self.set_hold_button_idle()
-            self.update_status("Settings saved.", COLOR_OK)
-            dialog.destroy()
-            # If the text provider changed local<->cloud, re-resolve Dictate so
-            # the speech path matches (local Whisper offline vs cloud STT).
-            if not self.jira_mode and self.mode_key in ("slow", "normal"):
-                target = self.dictate_speech_mode()
-                if target != self.mode_key:
-                    self.select_mode(target)
-                    return
-            if self.mode.get("backend") == "api" and self.model is None:
-                self.ensure_model_loaded_async(self.mode_key)
-
-        ctk.CTkButton(
-            buttons,
-            text="Cancel",
-            width=90,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=34,
-            corner_radius=10,
-            fg_color=BTN_NEUTRAL,
-            hover_color=BTN_NEUTRAL_HOVER,
-            command=dialog.destroy,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-        ctk.CTkButton(
-            buttons,
-            text="Save",
-            width=90,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            height=34,
-            corner_radius=10,
-            fg_color=BTN_GOOD,
-            hover_color=BTN_GOOD_HOVER,
-            command=save_settings,
-        ).pack(side=tk.LEFT)
-
-    def on_jira_profile_selected(self, _name=None):
-        profile = self.profile_by_name(self.jira_profile_var.get())
+    def select_jira_profile(self, profile_id):
+        profile = None
+        for candidate in self.all_jira_profiles():
+            if candidate["id"] == profile_id:
+                profile = candidate
         if not profile:
             return
         self.active_jira_profile_id = profile["id"]
         self.write_settings()
-        self.refresh_jira_instructions_status_label()
+        self.refresh_jira_profile_menu()
         self.update_status(f"Jira profile: {profile['name']}", COLOR_OK)
 
     def refresh_jira_profile_menu(self):
-        menu = getattr(self, "jira_profile_menu", None)
-        if menu is not None and menu.winfo_exists():
-            menu.configure(values=self.jira_profile_names())
-            self.jira_profile_var.set(self.active_profile()["name"])
+        self.push(
+            jira_profiles=[{"id": p["id"], "name": p["name"]} for p in self.all_jira_profiles()],
+            jira_profile=self.active_profile()["id"],
+            jira_profile_status=self.jira_instructions_status(),
+        )
 
     def jira_instructions_status(self):
         if self.jira_prompt_mode == JIRA_PROMPT_MODE_FULL_CUSTOM:
@@ -3339,270 +2429,62 @@ class DictationApp:
         return f"Profile: {self.active_profile()['name']}"
 
     def refresh_jira_instructions_status_label(self):
-        label = getattr(self, "jira_instructions_status_label", None)
-        if label is not None and label.winfo_exists():
-            label.configure(text=self.jira_instructions_status())
+        self.push(jira_profile_status=self.jira_instructions_status())
 
-    def open_jira_instructions_window(self):
-        if self.is_recording or self.generating_jira:
-            return
+    # ----------------------------------------------- Jira profiles (web sheet)
+    def profiles_snapshot(self):
+        return {
+            "profiles": self.all_jira_profiles(),
+            "active_id": self.active_profile()["id"],
+            "advanced": self.jira_prompt_mode == JIRA_PROMPT_MODE_FULL_CUSTOM,
+            "custom": self.jira_custom_prompt,
+            "tones": JIRA_TONES,
+            "lengths": JIRA_LENGTHS,
+        }
 
-        dialog = ctk.CTkToplevel(self.root)
-        dialog.title("Jira Profiles")
-        dialog.geometry("660x820")
-        dialog.configure(fg_color=COLOR_WINDOW)
-        dialog.transient(self.root)
-        dialog.after(50, dialog.grab_set)
+    def save_profiles_from_ui(self, data):
+        data = data or {}
+        custom = str(data.get("custom", "") or "").strip()
+        advanced = bool(data.get("advanced"))
+        if advanced and not custom:
+            return {"ok": False, "error": "Advanced override is enabled but empty."}
+        user = [
+            self.normalize_jira_profile(p)
+            for p in (data.get("profiles") or [])
+            if isinstance(p, dict) and not p.get("builtin")
+        ]
 
-        # Working copy: edits live here until Save commits them.
-        wp = [dict(p) for p in self.all_jira_profiles()]
-        state = {"sel_id": self.active_profile()["id"]}
-
-        body = ctk.CTkFrame(dialog, fg_color="transparent")
-        body.pack(fill=tk.BOTH, expand=True, padx=22, pady=20)
-
-        ctk.CTkLabel(
-            body,
-            text="Jira Profiles",
-            font=ctk.CTkFont(size=15, weight="bold"),
-            text_color=COLOR_TITLE,
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            body,
-            text="Switchable presets that shape Jira output: tone, length, section names and extra "
-                 "instructions. The selected profile becomes active when you Save. Built-in profiles "
-                 "are read-only — clone one to customize.",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_SUBTLE,
-            wraplength=580,
-            justify="left",
-        ).pack(anchor="w", pady=(2, 10))
-
-        def find(profile_id):
-            for p in wp:
-                if p["id"] == profile_id:
-                    return p
-            return wp[0]
-
-        def names():
-            return [p["name"] for p in wp]
-
-        def unique_name(base, ignore_id=None):
-            existing = {p["name"] for p in wp if p["id"] != ignore_id}
-            if base not in existing:
-                return base
-            i = 2
-            while f"{base} {i}" in existing:
-                i += 1
-            return f"{base} {i}"
-
-        # --- selector row ---
-        sel_row = ctk.CTkFrame(body, fg_color="transparent")
-        sel_row.pack(fill=tk.X, pady=(0, 12))
-        profile_var = tk.StringVar(value=find(state["sel_id"])["name"])
-        profile_menu = ctk.CTkOptionMenu(
-            sel_row,
-            variable=profile_var,
-            values=names(),
-            width=220,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_FIELD,
-            button_color=BTN_NEUTRAL,
-            button_hover_color=BTN_NEUTRAL_HOVER,
-            corner_radius=8,
-            dropdown_fg_color=COLOR_CARD,
-            dropdown_hover_color=BTN_PRIMARY,
-        )
-        profile_menu.pack(side=tk.LEFT)
-
-        # --- fields ---
-        name_var = tk.StringVar()
-        ctk.CTkLabel(body, text="Name", font=ctk.CTkFont(size=11, weight="bold"),
-                     text_color=COLOR_MUTED).pack(anchor="w")
-        name_entry = ctk.CTkEntry(body, textvariable=name_var, font=ctk.CTkFont(size=12),
-                                  fg_color=COLOR_FIELD, corner_radius=8)
-        name_entry.pack(fill=tk.X, pady=(2, 10))
-
-        knobs = ctk.CTkFrame(body, fg_color="transparent")
-        knobs.pack(fill=tk.X, pady=(0, 10))
-        tone_var = tk.StringVar(value="Professional")
-        length_var = tk.StringVar(value="Standard")
-        ctk.CTkLabel(knobs, text="Tone", font=ctk.CTkFont(size=11, weight="bold"),
-                     text_color=COLOR_MUTED).grid(row=0, column=0, sticky="w", padx=(0, 12))
-        ctk.CTkLabel(knobs, text="Length", font=ctk.CTkFont(size=11, weight="bold"),
-                     text_color=COLOR_MUTED).grid(row=0, column=1, sticky="w")
-        tone_menu = ctk.CTkOptionMenu(knobs, variable=tone_var, values=JIRA_TONES, width=200,
-                                      font=ctk.CTkFont(size=12), fg_color=COLOR_FIELD,
-                                      button_color=BTN_NEUTRAL, button_hover_color=BTN_NEUTRAL_HOVER,
-                                      corner_radius=8, dropdown_fg_color=COLOR_CARD,
-                                      dropdown_hover_color=BTN_PRIMARY)
-        tone_menu.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=(2, 0))
-        length_menu = ctk.CTkOptionMenu(knobs, variable=length_var, values=JIRA_LENGTHS, width=200,
-                                        font=ctk.CTkFont(size=12), fg_color=COLOR_FIELD,
-                                        button_color=BTN_NEUTRAL, button_hover_color=BTN_NEUTRAL_HOVER,
-                                        corner_radius=8, dropdown_fg_color=COLOR_CARD,
-                                        dropdown_hover_color=BTN_PRIMARY)
-        length_menu.grid(row=1, column=1, sticky="w", pady=(2, 0))
-
-        ctk.CTkLabel(body, text="Internal note sections (one per line — leave EMPTY for plain prose)",
-                     font=ctk.CTkFont(size=11, weight="bold"), text_color=COLOR_MUTED).pack(anchor="w")
-        sections_box = ctk.CTkTextbox(body, height=110, font=ctk.CTkFont(size=12), fg_color=COLOR_FIELD,
-                                      border_color=COLOR_CARD_BORDER, border_width=1, corner_radius=10,
-                                      wrap="word")
-        sections_box.pack(fill=tk.X, pady=(2, 10))
-
-        ctk.CTkLabel(body, text="Extra instructions",
-                     font=ctk.CTkFont(size=11, weight="bold"), text_color=COLOR_MUTED).pack(anchor="w")
-        extra_box = ctk.CTkTextbox(body, height=120, font=ctk.CTkFont(size=12), fg_color=COLOR_FIELD,
-                                   border_color=COLOR_CARD_BORDER, border_width=1, corner_radius=10,
-                                   wrap="word")
-        extra_box.pack(fill=tk.X, pady=(2, 8))
-
-        builtin_note = ctk.CTkLabel(body, text="", font=ctk.CTkFont(size=11),
-                                    text_color=COLOR_WARN, wraplength=580, justify="left")
-        builtin_note.pack(anchor="w", pady=(0, 6))
-
-        # --- advanced full-custom override (global) ---
-        advanced_var = tk.BooleanVar(value=self.jira_prompt_mode == JIRA_PROMPT_MODE_FULL_CUSTOM)
-        advanced_toggle = ctk.CTkCheckBox(body, text="Advanced: full custom prompt override (ignores profiles)",
-                                          variable=advanced_var, font=ctk.CTkFont(size=12),
-                                          fg_color=BTN_PRIMARY, hover_color=BTN_PRIMARY_HOVER)
-        advanced_toggle.pack(anchor="w", pady=(0, 6))
-        advanced_frame = ctk.CTkFrame(body, fg_color=COLOR_CARD, corner_radius=10)
-        ctk.CTkLabel(advanced_frame,
-                     text="Replaces ALL profile logic. Must return JSON with customer_comment and internal_note.",
-                     font=ctk.CTkFont(size=11), text_color=COLOR_WARN, wraplength=550,
-                     justify="left").pack(anchor="w", padx=12, pady=(10, 6))
-        custom_box = ctk.CTkTextbox(advanced_frame, height=120, font=ctk.CTkFont(size=12), fg_color=COLOR_FIELD,
-                                    border_color=COLOR_CARD_BORDER, border_width=1, corner_radius=10, wrap="word")
-        custom_box.pack(fill=tk.X, padx=12, pady=(0, 10))
-        custom_box.insert("1.0", self.jira_custom_prompt)
-
-        def update_advanced_visibility():
-            if advanced_var.get():
-                advanced_frame.pack(fill=tk.X, pady=(0, 10))
-            else:
-                advanced_frame.pack_forget()
-
-        advanced_toggle.configure(command=update_advanced_visibility)
-
-        status_label = ctk.CTkLabel(body, text="", font=ctk.CTkFont(size=11), text_color=COLOR_MUTED,
-                                    wraplength=580, justify="left")
-        status_label.pack(anchor="w", pady=(4, 8))
-
-        def set_status(message, color=COLOR_MUTED):
-            if status_label.winfo_exists():
-                status_label.configure(text=message, text_color=color)
-
-        def set_fields_editable(editable):
-            field_state = "normal" if editable else "disabled"
-            name_entry.configure(state=field_state)
-            tone_menu.configure(state=field_state)
-            length_menu.configure(state=field_state)
-            sections_box.configure(state=field_state)
-            extra_box.configure(state=field_state)
-
-        def load_fields(profile):
-            set_fields_editable(True)
-            name_var.set(profile["name"])
-            tone_var.set(profile["tone"])
-            length_var.set(profile["length"])
-            sections_box.delete("1.0", "end")
-            sections_box.insert("1.0", "\n".join(profile["sections"]))
-            extra_box.delete("1.0", "end")
-            extra_box.insert("1.0", profile.get("extra", ""))
-            if profile.get("builtin"):
-                set_fields_editable(False)
-                builtin_note.configure(text="Built-in profile — read-only. Click Clone to make an editable copy.")
-            else:
-                builtin_note.configure(text="")
-
-        def collect_into(profile):
-            # Persist current widget values back into the working dict (editable only).
-            if profile.get("builtin"):
-                return
-            sections = [s.strip() for s in sections_box.get("1.0", "end").splitlines() if s.strip()]
-            profile["name"] = unique_name(name_var.get().strip() or "Untitled", ignore_id=profile["id"])
-            profile["tone"] = tone_var.get() if tone_var.get() in JIRA_TONES else "Professional"
-            profile["length"] = length_var.get() if length_var.get() in JIRA_LENGTHS else "Standard"
-            profile["sections"] = sections or list(DEFAULT_JIRA_SECTIONS)
-            profile["extra"] = extra_box.get("1.0", "end").strip()
-
-        def on_select(_name=None):
-            target = None
-            for p in wp:
-                if p["name"] == profile_var.get():
-                    target = p
-                    break
-            if target is None:
-                return
-            collect_into(find(state["sel_id"]))
-            state["sel_id"] = target["id"]
-            load_fields(target)
-
-        profile_menu.configure(command=on_select)
-
-        def refresh_menu(select_id=None):
-            collect_into(find(state["sel_id"]))
-            if select_id:
-                state["sel_id"] = select_id
-            profile_menu.configure(values=names())
-            profile_var.set(find(state["sel_id"])["name"])
-            load_fields(find(state["sel_id"]))
-
-        def new_profile():
-            p = self.normalize_jira_profile({"name": unique_name("New Profile")})
-            wp.append(p)
-            refresh_menu(select_id=p["id"])
-            set_status("New profile created. Edit and Save.", COLOR_OK)
-
-        def clone_profile():
-            src = find(state["sel_id"])
-            collect_into(src)
-            p = self.normalize_jira_profile({
-                "name": unique_name(f"{src['name']} copy"),
-                "tone": src["tone"], "length": src["length"],
-                "sections": list(src["sections"]), "extra": src.get("extra", ""),
-            })
-            wp.append(p)
-            refresh_menu(select_id=p["id"])
-            set_status("Cloned to an editable profile.", COLOR_OK)
-
-        def delete_profile():
-            src = find(state["sel_id"])
-            if src.get("builtin"):
-                set_status("Built-in profiles cannot be deleted.", COLOR_ERROR)
-                return
-            wp.remove(src)
-            state["sel_id"] = wp[0]["id"]
-            refresh_menu()
-            set_status("Profile deleted. Save to confirm.", COLOR_WARN)
-
-        def save_all(close_dialog=True):
-            collect_into(find(state["sel_id"]))
-            custom = custom_box.get("1.0", "end").strip()
-            if advanced_var.get() and not custom:
-                set_status("Advanced override is enabled but empty.", COLOR_ERROR)
-                return False
-            self.jira_user_profiles = [
-                {k: v for k, v in p.items() if k != "builtin"}
-                for p in wp if not p.get("builtin")
-            ]
-            self.active_jira_profile_id = state["sel_id"]
+        def commit():
+            self.jira_user_profiles = [{k: v for k, v in p.items() if k != "builtin"} for p in user]
+            ids = {p["id"] for p in self.all_jira_profiles()}
+            active = data.get("active_id")
+            self.active_jira_profile_id = active if active in ids else DEFAULT_PROFILE_ID
             self.jira_prompt_mode = (
-                JIRA_PROMPT_MODE_FULL_CUSTOM if advanced_var.get() else JIRA_PROMPT_MODE_BUILTIN_EXTRA
+                JIRA_PROMPT_MODE_FULL_CUSTOM if advanced else JIRA_PROMPT_MODE_BUILTIN_EXTRA
             )
             self.jira_custom_prompt = custom
             self.write_settings()
             self.refresh_jira_profile_menu()
-            self.refresh_jira_instructions_status_label()
             self.update_status("Jira profiles saved.", COLOR_OK)
-            set_status("Saved.", COLOR_OK)
-            if close_dialog:
-                dialog.destroy()
-            return True
 
-        def test_worker(profile, mode, custom):
+        self.after(0, commit)
+        return {"ok": True}
+
+    def start_profile_test(self, data):
+        data = data or {}
+        profile = self.normalize_jira_profile(data.get("profile"))
+        advanced = bool(data.get("advanced"))
+        custom = str(data.get("custom", "") or "").strip()
+        mode = JIRA_PROMPT_MODE_FULL_CUSTOM if advanced else JIRA_PROMPT_MODE_BUILTIN_EXTRA
+
+        def status(message, color):
+            self.push(profiles_test={"text": message, "tone": COLOR_TONES.get(color, "plain")})
+
+        if mode == JIRA_PROMPT_MODE_FULL_CUSTOM and not custom:
+            status("Advanced override is enabled but empty.", COLOR_ERROR)
+            return
+
+        def worker():
             try:
                 source_name = LANGUAGES[self.input_language]["name"]
                 language_name = LANGUAGES[self.output_target]["name"]
@@ -3629,39 +2511,12 @@ class DictationApp:
                 internal = str(parsed.get("internal_note", "")).strip()
                 if not customer or not internal:
                     raise RuntimeError("Missing customer_comment or internal_note")
-                self.root.after(0, set_status, "Test OK: profile returned valid Jira JSON.", COLOR_OK)
+                status("Test OK: profile returned valid Jira JSON.", COLOR_OK)
             except Exception as exc:
-                self.root.after(0, set_status, f"Test failed: {str(exc)[:120]}", COLOR_ERROR)
+                status(f"Test failed: {str(exc)[:120]}", COLOR_ERROR)
 
-        def start_test():
-            collect_into(find(state["sel_id"]))
-            profile = self.normalize_jira_profile(find(state["sel_id"]))
-            mode = JIRA_PROMPT_MODE_FULL_CUSTOM if advanced_var.get() else JIRA_PROMPT_MODE_BUILTIN_EXTRA
-            custom = custom_box.get("1.0", "end").strip()
-            if mode == JIRA_PROMPT_MODE_FULL_CUSTOM and not custom:
-                set_status("Advanced override is enabled but empty.", COLOR_ERROR)
-                return
-            set_status("Testing with a sample note...", COLOR_WARN)
-            threading.Thread(target=test_worker, args=(profile, mode, custom), daemon=True).start()
-
-        def mk_btn(parent, text, cmd, color=BTN_NEUTRAL, hover=BTN_NEUTRAL_HOVER, width=90):
-            return ctk.CTkButton(parent, text=text, width=width, font=ctk.CTkFont(size=12, weight="bold"),
-                                 height=34, corner_radius=10, fg_color=color, hover_color=hover, command=cmd)
-
-        manage_row = ctk.CTkFrame(sel_row, fg_color="transparent")
-        manage_row.pack(side=tk.RIGHT)
-        mk_btn(manage_row, "New", new_profile, width=70).pack(side=tk.LEFT, padx=(0, 6))
-        mk_btn(manage_row, "Clone", clone_profile, width=70).pack(side=tk.LEFT, padx=(0, 6))
-        mk_btn(manage_row, "Delete", delete_profile, BTN_DANGER, BTN_DANGER_HOVER, width=70).pack(side=tk.LEFT)
-
-        buttons = ctk.CTkFrame(body, fg_color="transparent")
-        buttons.pack(side=tk.BOTTOM, anchor="e")
-        mk_btn(buttons, "Test", start_test).pack(side=tk.LEFT, padx=(0, 8))
-        mk_btn(buttons, "Cancel", dialog.destroy).pack(side=tk.LEFT, padx=(0, 8))
-        mk_btn(buttons, "Save", lambda: save_all(True), BTN_GOOD, BTN_GOOD_HOVER).pack(side=tk.LEFT)
-
-        load_fields(find(state["sel_id"]))
-        update_advanced_visibility()
+        status("Testing with a sample note...", COLOR_WARN)
+        threading.Thread(target=worker, daemon=True).start()
 
     def ensure_model_loaded_async(self, mode_key):
         if self.model_key_loaded == mode_key and self.model is not None:
@@ -3682,7 +2537,7 @@ class DictationApp:
             started = time.time()
             source = sr.Microphone()
             with source as mic_source:
-                self.root.after(0, self.update_status, "Calibrating ambient noise...", COLOR_WARN)
+                self.after(0, self.update_status, "Calibrating ambient noise...", COLOR_WARN)
                 self.recognizer.adjust_for_ambient_noise(
                     mic_source,
                     duration=mode["ambient_duration"],
@@ -3705,10 +2560,10 @@ class DictationApp:
             self.source = source
             self.model_key_loaded = mode_key
             elapsed = time.time() - started
-            self.root.after(0, self.finish_loading_mode, mode_key, elapsed)
+            self.after(0, self.finish_loading_mode, mode_key, elapsed)
         except Exception as exc:
             self.log_exception("load_mode_resources failed")
-            self.root.after(0, self.fail_loading_mode, str(exc))
+            self.after(0, self.fail_loading_mode, str(exc))
 
     def finish_loading_mode(self, mode_key, elapsed):
         self.model_loading = False
@@ -3720,7 +2575,7 @@ class DictationApp:
         self.update_status(f"{self.mode['label']} mode ready in {elapsed:.1f}s.", COLOR_OK)
         if self.pending_hotkey_recording:
             self.pending_hotkey_recording = False
-            self.root.after(100, self.start_hotkey_recording_command)
+            self.after(100, self.start_hotkey_recording_command)
 
     def fail_loading_mode(self, error_text):
         self.model_loading = False
@@ -3780,7 +2635,7 @@ class DictationApp:
         except Exception as exc:
             self.log_exception(f"poll_command_file failed: {exc}")
         finally:
-            self.root.after(150, self.poll_command_file)
+            self.after(150, self.poll_command_file)
 
     def handle_external_command(self, command):
         if command.get("action") in ("start_hotkey_recording", "toggle_quick_dictation"):
@@ -3792,12 +2647,7 @@ class DictationApp:
             return
         self.last_quick_hotkey_at = now
 
-        try:
-            self.root.deiconify()
-            self.root.lift()
-            self.root.focus_force()
-        except Exception:
-            pass
+        self.raise_window()
 
         if self.is_recording:
             self.stop_recording()
@@ -3865,10 +2715,31 @@ class DictationApp:
             return
 
         self.hide_after_hotkey_recording = False
-        try:
-            self.root.after(250, self.root.iconify)
-        except Exception:
-            pass
+        if self.window is not None:
+            def minimize():
+                try:
+                    self.window.minimize()
+                except Exception:
+                    pass
+            threading.Timer(0.25, minimize).start()
+
+    def raise_window(self):
+        if self.window is None:
+            return
+
+        def bring():
+            try:
+                self.window.restore()
+                self.window.show()
+                # on_top pulse is the portable "focus_force": it lifts the window
+                # above the app he is typing in, then lets it behave normally.
+                self.window.on_top = True
+                time.sleep(0.4)
+                self.window.on_top = False
+            except Exception:
+                pass
+
+        threading.Thread(target=bring, daemon=True).start()
 
     def capture_audio_loop(self, session=None):
         if session is None:
@@ -3891,7 +2762,7 @@ class DictationApp:
             reason = f"error: {exc}"
             self.log_exception("capture_audio_loop failed")
             if session == self.capture_session:
-                self.root.after(0, self.handle_capture_failure, f"Capture error: {str(exc)[:60]}")
+                self.after(0, self.handle_capture_failure, f"Capture error: {str(exc)[:60]}")
         finally:
             self.log_event(
                 f"microphone released session={session} after {time.monotonic() - opened_at:.1f}s ({reason})"
@@ -3913,10 +2784,10 @@ class DictationApp:
         while still_wanted():
             now = time.monotonic()
             if now - opened_at >= MAX_RECORDING_SECONDS:
-                self.root.after(0, self.stop_recording_if_session, session)
+                self.after(0, self.stop_recording_if_session, session)
                 return f"max length {MAX_RECORDING_SECONDS:.0f}s"
             if self.capture_speech_frames == 0 and now - opened_at >= NO_SPEECH_TIMEOUT_SECONDS:
-                self.root.after(0, self.stop_recording_if_session, session)
+                self.after(0, self.stop_recording_if_session, session)
                 return f"no speech in {NO_SPEECH_TIMEOUT_SECONDS:.0f}s"
 
             # Never block inside read(): poll what the device has delivered so a
@@ -3939,13 +2810,14 @@ class DictationApp:
 
             rms = audioop.rms(chunk, sample_width)
             threshold = max(self.energy_floor * SILENCE_RMS_MULTIPLIER, 120)
+            self.push_level(rms, threshold)
 
             timeout = self.silence_timeout_seconds()
             if rms >= threshold:
                 self.capture_speech_frames += 1
                 silence_deadline = time.time() + timeout if timeout is not None else None
             elif timeout is not None and self.capture_speech_frames > 0 and silence_deadline and time.time() >= silence_deadline:
-                self.root.after(0, self.stop_recording_if_session, session)
+                self.after(0, self.stop_recording_if_session, session)
                 return "silence"
         return "stopped"
 
@@ -3960,7 +2832,7 @@ class DictationApp:
             # chunk list is read; it no longer blocks, so this returns quickly.
             capture.join(timeout=MIC_STALL_SECONDS + 2)
         if not self.audio_chunks:
-            self.root.after(0, self.after_no_audio)
+            self.after(0, self.after_no_audio)
             return
 
         try:
@@ -3991,10 +2863,12 @@ class DictationApp:
                 if trigger_hit and not text.strip():
                     raise RuntimeError("Only the Jira trigger phrase was heard")
 
+            stt_elapsed = time.time() - started
             output_text = self.transform_output_text(text)
             elapsed = time.time() - started
             if not output_text:
                 raise RuntimeError("Text conversion returned empty output")
+            self.save_clip(audio_data, text, output_text, stt_elapsed)
 
             self.copy_to_clipboard(output_text)
             if not self.jira_mode and not trigger_hit:
@@ -4014,12 +2888,46 @@ class DictationApp:
                 result = {"dictate_jira": output_text}
             else:
                 result = output_text
-            self.root.after(0, self.after_transcription_success, result, elapsed, language_probability)
+            self.after(0, self.after_transcription_success, result, elapsed, language_probability)
         except sr.UnknownValueError:
-            self.root.after(0, self.after_transcription_error, "Could not understand the audio.")
+            self.after(0, self.after_transcription_error, "Could not understand the audio.")
         except Exception as exc:
             self.log_exception("process_audio failed")
-            self.root.after(0, self.after_transcription_error, f"Error: {str(exc)[:140]}")
+            self.after(0, self.after_transcription_error, f"Error: {str(exc)[:140]}")
+
+    def save_clip(self, pcm_audio, raw_text, output_text, stt_seconds):
+        if CLIPS_KEEP <= 0:
+            return
+        try:
+            os.makedirs(CLIPS_DIR, exist_ok=True)
+            stem = os.path.join(CLIPS_DIR, datetime.now().strftime("%Y%m%d-%H%M%S"))
+            with open(stem + ".wav", "wb") as handle:
+                handle.write(self.pcm_to_wav_bytes(pcm_audio))
+            if self.mode.get("backend") == "api":
+                engine = self.api_speech_provider()
+                model = DEFAULT_GEMINI_SPEECH_MODEL if engine == "gemini" else self.mode.get("api_model")
+            else:
+                engine, model = "whisper", self.mode.get("model_name")
+            with open(stem + ".json", "w", encoding="utf-8") as handle:
+                json.dump({
+                    "engine": engine,
+                    "model": model,
+                    "language": self.source_language(),
+                    "target": self.target_language(),
+                    "jira": self.jira_mode,
+                    "stt_seconds": round(stt_seconds, 2),
+                    "raw": raw_text,
+                    "output": output_text,
+                }, handle, ensure_ascii=False, indent=2)
+            clips = sorted(f for f in os.listdir(CLIPS_DIR) if f.endswith(".wav"))
+            for old in clips[:-CLIPS_KEEP]:
+                for ext in (".wav", ".json"):
+                    try:
+                        os.remove(os.path.join(CLIPS_DIR, old[:-4] + ext))
+                    except OSError:
+                        pass
+        except Exception:
+            self.log_exception("save_clip failed")
 
     def after_no_audio(self):
         self.set_mode_button_states()
@@ -4085,7 +2993,12 @@ class DictationApp:
         small = "ok" if self.is_model_cached("small") else "missing"
         medium = "ok" if self.is_model_cached("medium") else "missing"
         api_label = SPEECH_PROVIDER_LABELS.get(self.api_speech_provider(), "OpenAI")
-        self.cache_label.configure(text=f"Models: small {small} | medium {medium} | API: {api_label}")
+        self.push(cache={
+            "small": small == "ok",
+            "medium": medium == "ok",
+            "api": api_label,
+            "text": f"Models: small {small} | medium {medium} | API: {api_label}",
+        })
 
     def refresh_models(self):
         if self.model_loading or self.is_recording or self.refreshing_models:
@@ -4109,9 +3022,9 @@ class DictationApp:
                     num_workers=1,
                 )
                 results.append(f"{model_name} {time.time() - started:.1f}s")
-            self.root.after(0, self.finish_refresh_models, results)
+            self.after(0, self.finish_refresh_models, results)
         except Exception as exc:
-            self.root.after(0, self.fail_refresh_models, str(exc))
+            self.after(0, self.fail_refresh_models, str(exc))
 
     def require_speech_key(self):
         if self.api_speech_provider() == "gemini":
@@ -4281,7 +3194,7 @@ class DictationApp:
         prompt = (
             f"Transcribe {source_label} with high fidelity for numbers, times, names, "
             "technical terms, and dictated punctuation."
-        )
+        ) + self.speech_vocabulary_hint()
         body = self.build_multipart_body(
             boundary,
             fields={
@@ -4326,6 +3239,11 @@ class DictationApp:
         confidence = 1.0 if language == source_language else None
         return text, confidence
 
+    def speech_vocabulary_hint(self):
+        # Names and jargon the recognizer cannot guess from sound alone.
+        vocab = (self.speech_vocabulary or "").strip()
+        return f" Terms he often says: {vocab}." if vocab else ""
+
     def transcribe_with_gemini(self, pcm_audio):
         # Gemini has no /audio/transcriptions endpoint; transcription goes
         # through native generateContent with the WAV inlined as base64.
@@ -4338,8 +3256,10 @@ class DictationApp:
         prompt = (
             f"Transcribe this {source_label} audio verbatim, with high fidelity for "
             "numbers, times, names, technical terms, and dictated punctuation. "
+            "The speaker may mix in English and Portuguese words; keep each word in the "
+            "language it was spoken. "
             "Output ONLY the transcription text — no preamble, no quotes, no notes."
-        )
+        ) + self.speech_vocabulary_hint()
         payload = {
             "contents": [
                 {
@@ -4558,10 +3478,10 @@ class DictationApp:
         if self.source_language() == self.target_language():
             if raw_text.strip() == (polished_text or "").strip():
                 # Nothing was corrected. Say so instead of spending a call on it.
-                self.root.after(0, self.finish_coach, [], {}, True)
+                self.after(0, self.finish_coach, [], {}, True)
                 return
             reference = polished_text
-        self.root.after(0, self.start_coach_pending)
+        self.after(0, self.start_coach_pending)
         threading.Thread(
             target=self.coach_worker,
             args=(raw_text, reference, self.source_language()),
@@ -4573,10 +3493,10 @@ class DictationApp:
             tips = self.coach_review(raw_text, polished_text, spoken_language)
         except Exception:
             self.log_exception("coach_review failed")
-            self.root.after(0, self.fail_coach)
+            self.after(0, self.fail_coach)
             return
         repeats = self.record_coach_tips(tips)
-        self.root.after(0, self.finish_coach, tips, repeats, True)
+        self.after(0, self.finish_coach, tips, repeats, True)
 
     def coach_review(self, raw_text, polished_text, spoken_language):
         """Name the lessons in what he actually said.
@@ -4692,20 +3612,15 @@ class DictationApp:
         # Remembering WHY the body says what it says is what lets a repaint keep
         # live tips while still clearing a stale "coach off" message.
         self.coach_body_is_reason = is_reason
-        self.coach_text.configure(state="normal")
-        self.coach_text.delete("1.0", tk.END)
-        self.coach_text.insert("1.0", text)
-        self.coach_text.configure(state="disabled")
+        self.push(coach_body={"text": text, "reason": bool(is_reason), "tips": []})
 
     def refresh_coach_weakness(self):
         weakness = self.coach_top_weakness()
         if weakness is None:
-            self.coach_weakness_label.configure(text="")
+            self.push(coach_weakness="")
             return
         label, total = weakness
-        self.coach_weakness_label.configure(
-            text=f"Last {COACH_WINDOW}: {label} ({total}x)"
-        )
+        self.push(coach_weakness=f"Last {COACH_WINDOW}: {label} ({total}x)")
 
     def coach_inactive_reason(self):
         """Why the coach has nothing to say, in his words. None means it is on."""
@@ -4727,20 +3642,15 @@ class DictationApp:
         a first language detected wrong from the OS locale silenced the coach
         with no way to tell from the window why.
         """
-        # The language setters run during __init__, before the widgets exist.
-        if not hasattr(self, "coach_frame"):
-            return
         if self.jira_mode:
-            self.coach_frame.pack_forget()
+            self.push(coach_visible=False)
             return
-        self.coach_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(0, 8))
         reason = self.coach_inactive_reason()
         if reason:
-            self.coach_title_label.configure(text="Language coach - off")
-            self.coach_weakness_label.configure(text="")
+            self.push(coach_visible=True, coach_title="Language coach · off", coach_weakness="")
             self.set_coach_text(reason, is_reason=True)
         else:
-            self.coach_title_label.configure(text="Language coach")
+            self.push(coach_visible=True, coach_title="Language coach")
             self.refresh_coach_weakness()
             # Clear a stale "off" message, but never the tips he is reading.
             if getattr(self, "coach_body_is_reason", True):
@@ -4771,6 +3681,21 @@ class DictationApp:
                 if tip["note"]:
                     lines.append(f"    {tip['note']}")
         self.set_coach_text("\n".join(lines), is_reason=False)
+        self.push(coach_body={
+            "text": "\n".join(lines),
+            "reason": False,
+            "mode": self.coach_mode,
+            "tips": [
+                {
+                    "label": COACH_CATEGORIES.get(tip["category"], tip["category"]),
+                    "wrong": tip["wrong"],
+                    "right": tip["right"],
+                    "note": tip["note"],
+                    "seen": repeats.get(tip["category"]) or 0,
+                }
+                for tip in tips
+            ],
+        })
         self.refresh_coach_weakness()
 
     def fail_coach(self):
@@ -5280,13 +4205,41 @@ class DictationApp:
                 continue
 
 
+def main():
+    app = DictationApp()
+    api = JsApi(app)
+    window = webview.create_window(
+        APP_TITLE,
+        url=os.path.join(UI_DIR, "index.html"),
+        js_api=api,
+        width=1100,
+        height=760,
+        min_size=(940, 640),
+        background_color="#07080c",
+        on_top=True,
+        text_select=True,
+    )
+
+    def on_loaded():
+        app.attach_window(window)
+        app.update_title()
+        app.set_window_icon()
+        # Start on top so he sees it, then behave like a normal window.
+        threading.Timer(0.6, lambda: setattr(window, "on_top", False)).start()
+
+    window.events.loaded += on_loaded
+    icon = os.path.join(ASSET_DIR, "bananaphone-256.png")
+    webview.start(
+        icon=icon if os.path.isfile(icon) else None,
+        debug=bool(os.environ.get("BANANAPHONE_DEVTOOLS")),
+        private_mode=True,
+    )
+    os._exit(0)
+
+
 if __name__ == "__main__":
     try:
-        ctk.set_appearance_mode("dark")
-        ctk.set_default_color_theme("dark-blue")
-        root = ctk.CTk(className="BananaPhone")
-        app = DictationApp(root)
-        root.mainloop()
+        main()
     except Exception:
         with open(LOG_FILE, "a", encoding="utf-8") as log:
             log.write("\n[FATAL] BananaPhone failed before or during GUI startup\n")

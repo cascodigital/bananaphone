@@ -4,7 +4,13 @@ A desktop dictation tool for support engineers that turns speech in Portuguese, 
 
 ![License](https://img.shields.io/badge/license-MIT-blue) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![Status](https://img.shields.io/badge/status-active-green)
 
-<img src="docs/screenshots/dictate-coach.png" alt="BananaPhone dictating in English with the language coach" width="680">
+<img src="docs/screenshots/dictate.png" alt="BananaPhone 4.0 dictating in English with the language coach" width="760">
+
+> **4.0** is a new window: the whole interface was rebuilt as a web view (glass panels, one big
+> talk button, a live mic meter), with every 3.x feature kept. The default Gemini speech model is
+> now **Gemini 3.1 Flash-Lite**, picked after a benchmark on real dictations (see
+> [Speech engines compared](#speech-engines-compared)). Release notes:
+> [RELEASE_NOTES_4.0.0.md](RELEASE_NOTES_4.0.0.md).
 
 ## Overview
 
@@ -25,9 +31,16 @@ audio or ticket text leaves the machine.
 - **Coach the speaker**: one correction in Simple mode or up to four in Advanced mode, written in your first language, with a per-category count over the last 30 corrections. Coach output is shown in its own panel and never goes to the clipboard or the Jira note.
 - **Restyle** an existing dictation between `Raw` and `Professional` without dictating again; each style is generated once per dictation and cached.
 - **Translate pasted text** (e-mails, chats, tickets) while keeping line breaks, lists, IDs, error codes, paths and commands intact.
-- **Promote a dictation to Jira Mode** with a spoken trigger phrase, the **→ JIRA** button or `Ctrl+Shift+J`.
+- **Promote a dictation to Jira Mode** with a spoken trigger phrase, the **→ Jira** button or `Ctrl+Shift+J`.
 - **Choose where data goes**: OpenAI or Gemini in the cloud, or local Whisper and Ollama with no cloud calls.
 - **Keep a Jira history** of the last 10 generated tickets for reopening or copying.
+- **Teach it your words**: a Vocabulary list (product names, people, jargon) is sent with every cloud transcription so names stop coming back misspelled.
+- **See what it heard**: the talk button doubles as a live microphone meter, and the status line under it says what is happening at every step.
+
+| | |
+|---|---|
+| <img src="docs/screenshots/recording.png" alt="Recording with live mic meter" width="420"> | <img src="docs/screenshots/translate.png" alt="Translate pasted text" width="420"> |
+| Recording: the button turns red, the meter follows your voice, silence stops it | Translate tab: paste an e-mail or chat, `Ctrl+Enter` |
 
 ## How it works
 
@@ -49,9 +62,10 @@ audio or ticket text leaves the machine.
                                       never clipboard   in Jira Mode)
 ```
 
-- The app is a single file, `bananaphone.py`, with a CustomTkinter UI. `bananafone.py` is the legacy 1.x app, kept for reference ([README_V1.md](README_V1.md)).
+- The app logic is `bananaphone.py`; the window is HTML/CSS/JS in `ui/`, rendered by pywebview (WebView2 on Windows, WebKitGTK on Linux). Python owns all state and pushes it to the page; the page sends actions back. `bananafone.py` is the legacy 1.x app, kept for reference ([README_V1.md](README_V1.md)).
 - Text tasks use the OpenAI Chat Completions API shape, so any OpenAI-compatible endpoint works: OpenAI, Gemini's OpenAI-compatible endpoint, a local Ollama / llama.cpp / LM Studio server, or a custom URL.
 - Gemini has no Whisper-style transcription endpoint, so Gemini speech uses native `generateContent` with the WAV inline. Local text providers have no cloud speech-to-text, so API-mode speech falls back to OpenAI.
+- Gemini speech defaults to `gemini-3.1-flash-lite` (override with `BANANAFONE_GEMINI_MODEL`); Gemini text tasks stay on `gemini-2.5-flash`. The speech prompt carries your Vocabulary list and tells the model the speaker may mix languages, so each word is kept in the language it was spoken.
 - Gemini 2.5 thinking is capped per task (`reasoning_effort` none for translation, low for the coach and Jira) to avoid latency spikes.
 - The coach runs on its own thread after the text is already on the clipboard, so it cannot delay or break a dictation.
 - On the offline path, Jira section structure is checked deterministically and repaired if needed, and the Customer Comment is re-derived in a separate jargon-stripping pass so internal tooling details do not reach the end user.
@@ -61,8 +75,8 @@ audio or ticket text leaves the machine.
 ## Requirements
 
 - Windows or Linux (apt, dnf or pacman based distributions for `install.sh`)
-- Python 3.10+ (3.13+ supported via `audioop-lts`), `tkinter`, PortAudio and a working microphone
-- Python packages in `requirements.txt`: faster-whisper, SpeechRecognition, numpy, PyAudio, customtkinter, pynput
+- Python 3.10+ (3.13+ supported via `audioop-lts`), a system web view (WebView2 on Windows 10/11, WebKitGTK 4.1 on Linux), PortAudio and a working microphone
+- Python packages in `requirements.txt`: faster-whisper, SpeechRecognition, numpy, PyAudio, pywebview, pynput
 - One of:
   - an OpenAI API key and/or a Gemini API key (cloud), or
   - Ollama for the offline path (installable from Settings or with `--with-ollama`); no key required
@@ -101,7 +115,10 @@ Most settings live in the in-app **Settings** panel and are stored in `~/.config
 `~/.config/bananafone/jira_history.json`, coach statistics in `~/.config/bananafone/coach_profile.json`,
 and logs in `~/.local/state/bananafone/bananaphone.log`.
 
-<img src="docs/screenshots/settings-coach.png" alt="Settings panel with provider, coach and Jira options" width="420">
+| | |
+|---|---|
+| <img src="docs/screenshots/settings.png" alt="Settings: provider, model, test connection and vocabulary" width="420"> | <img src="docs/screenshots/profiles.png" alt="Jira profiles editor" width="420"> |
+| Settings: one provider for everything, **Test connection**, Vocabulary | Jira profiles: tone, length, sections; clone a built-in to customize |
 
 | Variable / key | Required | Default | Description |
 |---|---|---|---|
@@ -114,13 +131,15 @@ and logs in `~/.local/state/bananafone/bananaphone.log`.
 | Coach detail (Settings) | No | Simple | `Simple` (one correction) or `Advanced` (up to four) |
 | Polish same-language dictation (Settings) | No | on | Off restores pre-3.0 behaviour (raw transcript pasted as-is) |
 | Auto-generate after each dictation (Settings) | No | off | Generate Jira notes without clicking **Generate** |
+| Vocabulary (Settings) | No | empty | Comma-separated names and jargon sent to the cloud speech engine with every recording (max 1500 characters) |
 | Jira trigger phrases (Settings) | No | `banana jira, gera o jira, gerar o jira, generate jira, make it a ticket` | Spoken phrases that promote a dictation into Jira Mode (the Portuguese defaults mean "generate the Jira") |
 | `OPENAI_API_KEY` | For OpenAI | — | OpenAI key (alternative to entering it in Settings) |
 | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | For Gemini | — | Gemini key (alternative to entering it in Settings) |
 | `BANANAFONE_OPENAI_KEY_FILE` | No | a built-in default path | Markdown key file to read OpenAI/Gemini keys from, e.g. `BANANAFONE_OPENAI_KEY_FILE=~/.config/bananafone/ai-keys.md`. `chaves.txt` next to the script and `~/.config/bananafone/ai-keys.md` are also checked |
 | `BANANAFONE_OPENAI_MODEL` | No | `gpt-4o-mini-transcribe` | OpenAI speech model |
 | `BANANAFONE_OPENAI_TEXT_MODEL` | No | `gpt-4o-mini` | OpenAI text model |
-| `BANANAFONE_GEMINI_MODEL` / `BANANAFONE_GEMINI_TEXT_MODEL` | No | `gemini-2.5-flash` | Gemini speech / text model |
+| `BANANAFONE_GEMINI_MODEL` | No | `gemini-3.1-flash-lite` | Gemini speech model |
+| `BANANAFONE_GEMINI_TEXT_MODEL` | No | `gemini-2.5-flash` | Gemini text model (translation, coach, Jira) |
 | `BANANAFONE_OPENAI_TRANSCRIPT_URL`, `BANANAFONE_OPENAI_CHAT_URL`, `BANANAFONE_GEMINI_GENERATE_URL` | No | public endpoints | Endpoint overrides |
 | `BANANAPHONE_V2_SILENCE_TIMEOUT` | No | `3` | Default silence timeout in seconds, used until one is saved in Settings |
 | `BANANAFONE_MIN_SPEECH_SECONDS` | No | `0.35` | Minimum speech length accepted |
@@ -129,6 +148,8 @@ and logs in `~/.local/state/bananafone/bananaphone.log`.
 | `BANANAFONE_MAX_RECORDING_SECONDS` | No | `600` | Maximum length of one recording |
 | `BANANAFONE_MIC_STALL_SECONDS` | No | `3` | Stop if the input device stops delivering audio |
 | `BANANAPHONE_FORCE_PYNPUT` | No | unset | Force the `pynput` global hotkey listener on Wayland |
+| `BANANAPHONE_KEEP_CLIPS` | No | `30` | Keep the last N recordings (WAV + JSON with what each engine returned) in `~/.local/state/bananafone/clips` for checking transcription quality; `0` turns it off. Clips never leave the machine |
+| `BANANAPHONE_DEVTOOLS` | No | unset | `1` opens the web view's developer tools |
 | `BANANAPHONE_GITHUB_REPO` | No | `cascodigital/bananaphone` | Repository checked for updates |
 
 API keys are resolved in this order: environment variable, key saved in Settings, then the key
@@ -145,12 +166,12 @@ in backticks, and the Gemini key from a line containing `Gemini` with an `AIza..
 | Action | How |
 |---|---|
 | Quick dictation (toggle) | `Ctrl+Shift+D` |
-| Send transcript to Jira Mode | `Ctrl+Shift+J`, the **→ JIRA** button, or end the dictation with a trigger phrase |
+| Send transcript to Jira Mode | `Ctrl+Shift+J`, the **→ Jira** button, or end the dictation with a trigger phrase |
 | Translate pasted text | **Translate** tab, `Ctrl+Enter` |
 | Edit generated text before copying | **Edit** toggle on each panel |
 | Reuse a past ticket | **History** tab: select, then **Reopen**, **Copy Customer** or **Copy Internal** |
 
-<img src="docs/screenshots/jira-mode.png" alt="Jira Mode workspace" width="620">
+<img src="docs/screenshots/jira.png" alt="Jira Mode: notes, profile, Generate, Customer Comment" width="760">
 
 ### Jira Mode example
 
@@ -187,16 +208,56 @@ The explanation is written in the speaker's first language (here: "*Pulso* in Po
 *wrist* in English."). `[4x]` is how often that category appeared in the last 30 corrections. The
 coach result arrives after the text is already copied.
 
-Release notes for the 3.0 feature release are in [RELEASE_NOTES_3.0.0.md](RELEASE_NOTES_3.0.0.md);
+Release notes: [4.0.0](RELEASE_NOTES_4.0.0.md), [3.0.0](RELEASE_NOTES_3.0.0.md);
 fixes in 3.0.1 to 3.0.4, open issues and plans are tracked in [FUTURE_RELEASES.md](FUTURE_RELEASES.md);
 per-version downloads are on the [Releases page](https://github.com/cascodigital/bananaphone/releases).
+
+## Speech engines compared
+
+Transcription quality is most of what you feel. To pick the 4.0 default, four real dictations by
+the author (two in English, two in Brazilian Portuguese, 24 to 38 seconds each, ordinary laptop
+microphone, IT jargon and product names mixed in) were run through every engine the app can use.
+Same audio, same prompt, December 2026. Times are wall clock for one clip, network included.
+
+| Engine | Time per clip | What it got wrong |
+|---|---|---|
+| **Gemini 3.1 Flash-Lite** (new default) | **~2.3 s** | Almost nothing: product names right, Portuguese slang kept. Smooths an occasional English grammar slip |
+| Gemini 2.5 Flash (old default) | ~2 s | Mishears similar words ("editando" for "ditando"), "Cloud Code" for "Claude Code", invented phrases on fast speech |
+| Gemini 2.5 Flash + Vocabulary | ~2 s | Slightly better; still the most errors among cloud models |
+| Gemini 3.5 Flash | ~5 s | Good |
+| Gemini 3.8 Flash | ~14 s | Near-perfect, too slow for a hotkey |
+| Gemini 2.5 Pro | ~25 s | Near-perfect, too slow for a hotkey |
+| OpenAI gpt-4o-transcribe | 2.4 to 4.3 s | Good, but "Cloud Code" every time |
+| OpenAI gpt-4o-mini-transcribe | 1.5 to 2.6 s | Decent; same name errors |
+| Local Whisper large-v3-turbo (CPU) | 23 to 46 s | Name errors, invented words |
+| Local Whisper medium (CPU) | 43 to 61 s | Formal Portuguese ("você" for "tu"), similar-word errors |
+
+Local runs used `faster-whisper` on a 12-thread laptop CPU with no GPU.
+
+**Recommendation: use Gemini 3.1 Flash-Lite.** It is as fast as the old default, it is the most
+accurate of the fast engines, and it costs very little: about US$0.50 per million audio tokens,
+which works out to well under one US cent for a 30-second dictation (a heavy day of dictation
+stays in cents). Prices change; check Google's pricing page. Free-tier Gemini keys also work, with
+Google's rate limits and data terms.
+
+**Local Whisper is the private option, not the better one.** It keeps audio on the machine and costs
+nothing, but on a CPU it takes longer than you spoke and makes more mistakes. A GPU makes it fast;
+it does not make it more accurate. NPUs in newer laptops are not used by `faster-whisper`
+(CTranslate2); they would need an OpenVINO or ONNX Runtime build.
+
+The coach compares what you said with the polished text. Flash-Lite occasionally fixes a small
+English grammar mistake while transcribing, and a mistake it hides is one the coach cannot point
+out. If coaching matters more than speed, `BANANAFONE_GEMINI_MODEL=gemini-3.5-flash` is the
+closer listener.
+
+Fill in **Settings → Vocabulary** with the names you say every day; it helps every cloud engine.
 
 ## Limitations
 
 - Supported languages are Portuguese (Brazilian), Spanish and English only.
 - Cloud providers receive the audio and/or text; only the local Whisper + Ollama path keeps both on the machine. The main window shows the active path, but the choice is the user's.
 - On Wayland there is no in-process global hotkey; `Ctrl+Shift+D` depends on the GNOME shortcut created by `install.sh` (other desktops must bind `bananaphone-toggle` manually).
-- A desktop-wide text-selection freeze on Linux/Wayland while the app runs is under investigation (see [FUTURE_RELEASES.md](FUTURE_RELEASES.md)).
+- A desktop-wide text-selection freeze on Linux/Wayland was investigated under the 3.x Tk window (see [FUTURE_RELEASES.md](FUTURE_RELEASES.md)). 4.0 no longer uses Tk; it has not been seen since, but not long enough to call it fixed.
 - The coach is disabled in Jira Mode and only runs when the spoken language differs from the configured first language.
 - Offline quality depends on the local model; the 7B model runs on CPU, the 14B model needs a GPU for usable speed.
 - API keys are stored in plain text in the local settings file.

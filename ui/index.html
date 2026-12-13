@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BananaPhone</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="booting">
+<div class="aurora"></div>
+
+<div class="app">
+  <!-- Header -------------------------------------------------------- -->
+  <header class="top">
+    <div class="brand">
+      <div class="logo">B</div>
+      <div>
+        <div class="name">BananaPhone</div>
+        <div class="ver" id="ver"></div>
+      </div>
+    </div>
+    <div class="seg mode-seg" id="modeSeg" data-lock>
+      <div class="pill"></div>
+      <button data-v="dictate">Dictate</button>
+      <button data-v="jira">Jira Mode</button>
+    </div>
+    <div class="top-actions">
+      <button class="icon-btn" id="openSettings" title="Settings" data-lock>
+        <svg viewBox="0 0 24 24"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="update hide" id="updateBar">
+    <span>✦ <b id="updTag"></b> is available — you're on <span id="updCur"></span>.</span>
+    <button class="btn sm" id="updOpen">Download</button>
+    <button class="icon-btn sm" id="updClose" title="Dismiss">✕</button>
+  </div>
+
+  <main class="main">
+    <!-- Left column ---------------------------------------------------- -->
+    <section class="left">
+      <div class="card route">
+        <div class="lang">
+          <label class="sel" data-lock>
+            <small>Input</small>
+            <select id="inputSel"></select>
+          </label>
+          <button class="swap" id="swap" title="Swap languages" data-lock>⇄</button>
+          <label class="sel" data-lock>
+            <small>Output</small>
+            <select id="outputSel"></select>
+          </label>
+        </div>
+        <div class="style-row" id="styleRow">
+          <span class="lbl">Style</span>
+          <div class="seg small" id="styleSeg" data-lock><div class="pill"></div></div>
+        </div>
+      </div>
+
+      <div class="card mic" id="mic">
+        <button class="orb" id="orb" title="Click to talk · Ctrl+Shift+D">
+          <svg class="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+          <svg class="i-note" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          <svg class="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+          <span class="spin"></span>
+        </button>
+        <div class="wave" id="wave"></div>
+        <div class="talk-text" id="talkText">Loading</div>
+        <div class="status" id="status"></div>
+      </div>
+
+      <div class="card jira-ctl" id="jiraCtl">
+        <div class="jrow meta">
+          <span class="count" id="notesCount">0 notes captured</span>
+          <span class="muted" id="lastGen">Not generated yet</span>
+        </div>
+        <label class="field" data-lock>
+          <small>Profile</small>
+          <select id="profileSel"></select>
+        </label>
+        <div class="jrow">
+          <button class="btn pri grow" id="generate" data-lock>✦ Generate</button>
+          <button class="btn danger" id="clearNotes" data-lock>Clear</button>
+        </div>
+        <div class="jrow">
+          <label class="field grow" data-lock><select id="regenSel"></select></label>
+          <button class="btn" id="regenerate" data-lock>↻ Regenerate</button>
+        </div>
+        <div class="validation" id="validation">Output not generated yet</div>
+      </div>
+
+      <div class="card privacy">
+        <h4>Where your data goes</h4>
+        <div class="prow"><span>Speech → text</span><span class="badge" id="pSpeech"></span></div>
+        <div class="prow"><span>Text / Jira</span><span class="badge" id="pText"></span></div>
+      </div>
+    </section>
+
+    <!-- Right column --------------------------------------------------- -->
+    <section class="card right">
+      <!-- Dictate view -->
+      <div class="view" id="vDictate">
+        <div class="rhead">
+          <div class="tabs" id="dTabs">
+            <button class="tab" data-t="transcript">Transcript</button>
+            <button class="tab" data-t="translate">Translate</button>
+          </div>
+          <div class="spacer"></div>
+          <div class="acts" data-pane="transcript">
+            <button class="btn" id="toJira" title="Send to Jira · Ctrl+Shift+J" data-lock>→ Jira</button>
+            <button class="btn" data-edit="result" data-lock>Edit</button>
+            <button class="btn pri" id="copyResult" data-lock>Copy</button>
+          </div>
+          <div class="acts hide" data-pane="translate">
+            <button class="btn" id="pasteClip" data-lock>Paste</button>
+            <button class="btn" id="clearPaste" data-lock>Clear</button>
+            <button class="btn pri" id="translate" data-lock>Translate <kbd>Ctrl+Enter</kbd></button>
+          </div>
+        </div>
+        <div class="pane" data-pane="transcript">
+          <textarea id="t_result" class="doc" readonly placeholder="Your dictation lands here, already on the clipboard."></textarea>
+        </div>
+        <div class="pane hide" data-pane="translate">
+          <textarea id="t_paste" class="doc" placeholder="Paste an e-mail, chat or ticket. It is translated INPUT → OUTPUT keeping lists, IDs, paths and commands intact."></textarea>
+        </div>
+        <div class="coach" id="coach">
+          <div class="coach-head">
+            <b id="coachTitle">Language coach</b>
+            <span id="coachWeak"></span>
+          </div>
+          <div class="coach-body" id="coachBody"></div>
+        </div>
+      </div>
+
+      <!-- Jira view -->
+      <div class="view hide" id="vJira">
+        <div class="rhead">
+          <div class="tabs" id="jTabs">
+            <button class="tab" data-t="raw">Raw Notes</button>
+            <button class="tab" data-t="customer">Customer</button>
+            <button class="tab" data-t="internal">Internal</button>
+            <button class="tab" data-t="history">History</button>
+          </div>
+          <div class="spacer"></div>
+          <div class="acts hide" data-pane="customer">
+            <button class="btn" data-edit="customer" data-lock>Edit</button>
+            <button class="btn pri" id="copyCustomer" data-lock>Copy Customer</button>
+          </div>
+          <div class="acts hide" data-pane="internal">
+            <button class="btn" data-edit="internal" data-lock>Edit</button>
+            <button class="btn pri" id="copyInternal" data-lock>Copy Internal</button>
+          </div>
+          <div class="acts hide" data-pane="history">
+            <button class="btn" id="hReopen">Reopen</button>
+            <button class="btn" id="hCopyC">Copy Customer</button>
+            <button class="btn" id="hCopyI">Copy Internal</button>
+          </div>
+        </div>
+        <div class="pane" data-pane="raw">
+          <textarea id="t_raw_notes" class="doc" placeholder="Each dictated note lands here. Edit freely — this box is what gets generated."></textarea>
+        </div>
+        <div class="pane hide" data-pane="customer">
+          <textarea id="t_customer" class="doc" readonly placeholder="Customer Comment appears here after Generate."></textarea>
+        </div>
+        <div class="pane hide" data-pane="internal">
+          <textarea id="t_internal" class="doc" readonly placeholder="Internal Note appears here after Generate."></textarea>
+        </div>
+        <div class="pane hide" data-pane="history">
+          <div class="history" id="history"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span class="chip" id="cacheSmall">small</span>
+    <span class="chip" id="cacheMedium">medium</span>
+    <span class="route-sum" id="routeSum"></span>
+    <span class="spacer"></span>
+    <span class="muted" id="defaults"></span>
+    <button class="btn sm good" id="setDefault" data-lock>Set default</button>
+  </footer>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- Settings sheet ------------------------------------------------------ -->
+<div class="sheet hide" id="settings">
+  <div class="sheet-card">
+    <div class="sheet-head">
+      <h2>Settings</h2>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="sheet-body">
+      <section class="grp">
+        <h3>Recording</h3>
+        <div class="kv">
+          <span>Silence auto-stop</span>
+          <div class="seg small" id="sSilence"><div class="pill"></div></div>
+        </div>
+      </section>
+
+      <section class="grp">
+        <h3>AI provider <em>speech, translation &amp; Jira</em></h3>
+        <label class="field"><small>Provider</small><select id="sProvider"></select></label>
+        <div id="sTierWrap">
+          <label class="field"><small>Local quality</small><select id="sTier"></select></label>
+          <p class="hint" id="sTierHint"></p>
+        </div>
+        <label class="field" id="sModelWrap"><small>Model</small><input id="sModel" spellcheck="false"></label>
+        <label class="field" id="sUrlWrap"><small>Server URL</small><input id="sUrl" spellcheck="false"></label>
+        <div class="inline">
+          <button class="btn" id="sTest">Test connection</button>
+          <span class="st" id="sTestStatus"></span>
+        </div>
+        <div id="sPullWrap">
+          <div class="inline">
+            <button class="btn pri" id="sPull">Download offline models</button>
+            <span class="st" id="sPullStatus"></span>
+          </div>
+          <div class="bar hide" id="sPullBar"><i></i></div>
+        </div>
+        <p class="hint" id="sProviderHint"></p>
+      </section>
+
+      <section class="grp">
+        <h3>Vocabulary <em>names and jargon the speech engine should expect</em></h3>
+        <label class="field"><small>Comma separated</small><textarea id="sVocab" rows="3" spellcheck="false" placeholder="Claude Code, Jira, Intune, Exchange Online, SharePoint, ..."></textarea></label>
+        <p class="hint">Sent with every recording to the cloud speech engine. Fixes the words it keeps mishearing: product names, people, sites.</p>
+      </section>
+
+      <section class="grp">
+        <h3>API keys</h3>
+        <label class="field"><small>OpenAI API key</small><input id="sOpenai" type="password" spellcheck="false" autocomplete="off"></label>
+        <p class="st" id="sOpenaiSt"></p>
+        <label class="field"><small>Gemini API key</small><input id="sGemini" type="password" spellcheck="false" autocomplete="off"></label>
+        <p class="st" id="sGeminiSt"></p>
+        <p class="hint">Keys are stored only in ~/.config/bananafone/settings_v2.json. Environment variables and chaves.txt still work as a fallback.</p>
+      </section>
+
+      <section class="grp">
+        <h3>Writing &amp; coach</h3>
+        <div class="kv"><span>My first language <em>never coached; tips are written in it</em></span><select id="sNative"></select></div>
+        <div class="kv"><span>Coach detail <em>Simple = one correction, a few words</em></span><select id="sCoachMode"></select></div>
+        <label class="check"><input type="checkbox" id="sPolish"><span>Polish same-language dictation <em>EN → EN rewritten as professional prose</em></span></label>
+        <label class="check"><input type="checkbox" id="sCoach"><span>Coach the language I speak <em>never touches the clipboard</em></span></label>
+      </section>
+
+      <section class="grp">
+        <h3>Jira</h3>
+        <div class="inline">
+          <button class="btn" id="sProfiles">Jira profiles…</button>
+          <span class="st" id="sJiraStatus"></span>
+        </div>
+        <label class="check"><input type="checkbox" id="sAuto"><span>Auto-generate after each dictation <em>no Generate click</em></span></label>
+        <label class="check"><input type="checkbox" id="sTrigger"><span>Dictate: a closing phrase sends the transcript to Jira</span></label>
+        <label class="field"><small>Trigger phrases, comma separated</small><input id="sTriggers" spellcheck="false"></label>
+        <p class="hint">Also on the → Jira button and Ctrl+Shift+J.</p>
+      </section>
+    </div>
+    <div class="sheet-foot">
+      <button class="btn" data-close>Cancel</button>
+      <button class="btn good" id="sSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Jira profiles sheet ------------------------------------------------- -->
+<div class="sheet hide" id="profiles">
+  <div class="sheet-card wide">
+    <div class="sheet-head">
+      <h2>Jira profiles</h2>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="sheet-body">
+      <p class="hint">Switchable presets that shape Jira output: tone, length, section names and extra instructions. The selected profile becomes active when you save. Built-in profiles are read-only — clone one to customize.</p>
+      <div class="inline">
+        <select id="pSel" class="grow"></select>
+        <button class="btn" id="pNew">New</button>
+        <button class="btn" id="pClone">Clone</button>
+        <button class="btn danger" id="pDel">Delete</button>
+      </div>
+      <label class="field"><small>Name</small><input id="pName" spellcheck="false"></label>
+      <div class="two">
+        <label class="field"><small>Tone</small><select id="pTone"></select></label>
+        <label class="field"><small>Length</small><select id="pLength"></select></label>
+      </div>
+      <label class="field"><small>Internal note sections <em>one per line — leave empty for plain prose</em></small><textarea id="pSections" rows="4"></textarea></label>
+      <label class="field"><small>Extra instructions</small><textarea id="pExtra" rows="5"></textarea></label>
+      <p class="st warn" id="pBuiltin"></p>
+      <label class="check"><input type="checkbox" id="pAdv"><span>Advanced: full custom prompt override <em>ignores profiles</em></span></label>
+      <div class="adv hide" id="pAdvWrap">
+        <p class="st warn">Replaces ALL profile logic. Must return JSON with customer_comment and internal_note.</p>
+        <textarea id="pCustom" rows="6"></textarea>
+      </div>
+      <p class="st" id="pStatus"></p>
+    </div>
+    <div class="sheet-foot">
+      <button class="btn" id="pTest">Test</button>
+      <span class="spacer"></span>
+      <button class="btn" data-close>Cancel</button>
+      <button class="btn good" id="pSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -31,8 +31,8 @@ jobs:
           pyinstaller --noconfirm --clean --windowed --onedir
           --name BananaPhone
           --icon assets/bananaphone.ico
-          --add-data "assets;assets"
-          --collect-all customtkinter
+          --add-data "assets;assets" --add-data "ui;ui"
+          --collect-all webview
           --collect-all faster_whisper
           --collect-all ctranslate2
           --collect-all av
@@ -51,8 +51,8 @@ jobs:
           pyinstaller --noconfirm --clean --console --onedir `
             --name BananaPhone-Debug `
             --icon assets/bananaphone.ico `
-            --add-data "assets;assets" `
-            --collect-all customtkinter `
+            --add-data "assets;assets" --add-data "ui;ui" `
+            --collect-all webview `
             --collect-all faster_whisper `
             --collect-all ctranslate2 `
             --collect-all av `
@@ -61,6 +61,7 @@ jobs:
           Compress-Archive -Path dist\BananaPhone-Debug\* -DestinationPath "BananaPhone-Debug-Console-$version.zip" -Force
           $sourceRoot = "BananaPhone-Source-$version"
           New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
+          Copy-Item ui -Recurse -Destination $sourceRoot
           Copy-Item bananaphone.py,requirements.txt,install_windows.ps1,Install-BananaPhone.bat,Run-BananaPhone.bat,README_WINDOWS.md,LICENSE -Destination $sourceRoot
           Copy-Item assets -Destination $sourceRoot -Recurse
           Copy-Item docs -Destination $sourceRoot -Recurse
@@ -101,7 +102,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y portaudio19-dev libfuse2
+          sudo apt-get install -y portaudio19-dev libfuse2 libgirepository-2.0-dev libcairo2-dev pkg-config gir1.2-webkit2-4.1
 
       - name: Install dependencies
         run: |
@@ -113,7 +114,8 @@ jobs:
           pyinstaller --noconfirm --clean --windowed --onedir
           --name BananaPhone
           --add-data "assets:assets"
-          --collect-all customtkinter
+          --add-data "ui:ui"
+          --collect-all webview
           --collect-all faster_whisper
           --collect-all ctranslate2
           --collect-all av

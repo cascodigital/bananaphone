@@ -1,8 +1,9 @@
 # BananaPhone on Windows
 
 Same engine as Linux: PyAudio capture, local `faster-whisper` transcription or
-cloud `API` mode via OpenAI, plus `JIRA MODE`. The UI is CustomTkinter (dark,
-rounded controls).
+cloud `API` mode via OpenAI or Gemini, plus Jira Mode. Since 4.0 the window is a
+web view (HTML/CSS in `ui/`) rendered by pywebview on Microsoft Edge WebView2, which
+ships with Windows 10 and 11.
 
 ## TL;DR — fastest install
 
@@ -56,7 +57,7 @@ The installer creates:
 
 - an installed copy of the app at `%LOCALAPPDATA%\BananaPhone`
   (override with `-InstallDir "D:\Apps\BananaPhone"`)
-- `.venv` inside it, with all dependencies (including `customtkinter`)
+- `.venv` inside it, with all dependencies (including `pywebview`)
 - a **Desktop** shortcut `BananaPhone.lnk`
 - a **Start Menu** shortcut under `BananaPhone`
 - shortcuts target `pythonw.exe` so there is **no black console window**
@@ -131,7 +132,7 @@ Output:
 - one-folder: `dist\BananaPhone\BananaPhone.exe` — zip the whole `BananaPhone` folder to share it
 - one-file (`.\build_windows_exe.ps1 -OneFile`): `dist\BananaPhone.exe` — a single file, slower first launch
 
-The build bundles `customtkinter`, `faster-whisper`, `ctranslate2` and `av`.
+The build bundles `pywebview`, the `ui/` folder, `faster-whisper`, `ctranslate2` and `av`.
 Local Whisper models (`small` / `medium`) are still downloaded on first use into
 `%USERPROFILE%\.cache\huggingface`. `API` mode uses the configured cloud speech
 provider, so it needs an OpenAI or Gemini key but no local model download.

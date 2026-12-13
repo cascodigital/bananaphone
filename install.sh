@@ -2,8 +2,8 @@
 # BananaPhone - Linux installer
 #
 # Installs EVERYTHING the app needs on a clean machine:
-#   - system packages: python3 + venv, tkinter, PortAudio + build headers
-#     (PyAudio compiles against PortAudio; tkinter is NOT pip-installable)
+#   - system packages: python3 + venv, WebKitGTK + GObject introspection, PortAudio + build headers
+#     (PyAudio compiles against PortAudio; PyGObject against girepository)
 #   - a local .venv with all Python dependencies
 #   - a .desktop launcher
 #   - a GNOME quick-dictation shortcut (Ctrl+Shift+D) when gsettings exists
@@ -52,21 +52,27 @@ install_system_deps() {
     log "Installing system packages with apt..."
     $SUDO apt-get update -qq
     $SUDO apt-get install -y \
-      python3 python3-venv python3-dev python3-tk \
+      python3 python3-venv python3-dev \
+      gir1.2-webkit2-4.1 libcairo2-dev pkg-config \
       portaudio19-dev libportaudio2 \
       build-essential xdotool
+    # PyGObject >= 3.51 builds against girepository-2.0 (Ubuntu 24.04+);
+    # older releases only ship 1.0, handled by the pin in the venv step.
+    $SUDO apt-get install -y libgirepository-2.0-dev 2>/dev/null \
+      || $SUDO apt-get install -y libgirepository1.0-dev
   elif command -v dnf >/dev/null 2>&1; then
     log "Installing system packages with dnf..."
     $SUDO dnf install -y \
-      python3 python3-virtualenv python3-devel python3-tkinter \
+      python3 python3-virtualenv python3-devel \
+      webkit2gtk4.1 gobject-introspection-devel cairo-devel pkgconf-pkg-config \
       portaudio portaudio-devel \
       gcc gcc-c++ make xdotool
   elif command -v pacman >/dev/null 2>&1; then
     log "Installing system packages with pacman..."
     $SUDO pacman -Sy --needed --noconfirm \
-      python tk portaudio base-devel xdotool
+      python portaudio base-devel xdotool webkit2gtk-4.1 gobject-introspection cairo
   else
-    fail "No supported package manager (apt/dnf/pacman) found. Install python3, python3-tk, and portaudio dev headers manually, then re-run."
+    fail "No supported package manager (apt/dnf/pacman) found. Install python3, WebKitGTK 4.1, gobject-introspection and portaudio dev headers manually, then re-run."
   fi
   ok "System dependencies ready."
 }
@@ -97,13 +103,17 @@ fi
 
 log "Installing Python dependencies (faster-whisper is large, be patient)..."
 "$VENV_DIR/bin/python" -m pip install --upgrade pip
+if ! pkg-config --exists girepository-2.0 2>/dev/null; then
+  # Distro only has girepository-1.0: newest PyGObject that still builds on it.
+  "$VENV_DIR/bin/python" -m pip install "pygobject<3.51"
+fi
 "$VENV_DIR/bin/python" -m pip install -r "$REPO_DIR/requirements.txt"
 ok "Python dependencies installed."
 
 # --- sanity check ----------------------------------------------------------
 log "Verifying imports..."
 "$VENV_DIR/bin/python" - <<'PY'
-import tkinter, customtkinter, numpy, speech_recognition, pyaudio
+import webview, numpy, speech_recognition, pyaudio
 from faster_whisper import WhisperModel
 print("All imports OK")
 PY

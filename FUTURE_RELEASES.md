@@ -1,10 +1,13 @@
 # Future Releases
 
-Status as of v3.0.4.
+Status as of v4.0.0.
 
 ## Open
 
 ### Text selection freezes desktop-wide while BananaPhone runs (unresolved, 2026-09-29)
+- 4.0 update: the window is no longer Tk (pywebview / WebKitGTK), which removes the
+  `tk_popup` global grab, the Tk PRIMARY owner and the `-topmost` / `focus_force` calls listed
+  below. Not observed on 4.0 so far; keep `tools/input-watch.py` running before calling it fixed.
 - Symptom: mouse text selection stops working in other apps (native Wayland clients such as
   tilix) and only recovers when BananaPhone is closed. Intermittent, so any claim of a fix
   needs the real event observed, not a manual trigger.
