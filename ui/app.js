@@ -340,6 +340,9 @@
     $("#sAuto").checked = SS.auto_generate; $("#sTrigger").checked = SS.trigger;
     $("#sTriggers").value = SS.trigger_phrases;
     $("#sVocab").value = SS.vocabulary || "";
+    $("#sClips").checked = !!SS.keep_clips;
+    $("#sClipsHint").textContent = "Saves the audio and what the engine heard, on this computer only" +
+      (SS.clips_dir ? " (" + SS.clips_dir + ")" : "") + ". Off by default.";
     $("#sJiraStatus").textContent = SS.jira_status;
     ["#sTestStatus", "#sPullStatus"].forEach(s => $(s).textContent = "");
     $("#sPullBar").classList.add("hide");
@@ -365,6 +368,7 @@
       auto_generate: $("#sAuto").checked, trigger: $("#sTrigger").checked,
       trigger_phrases: $("#sTriggers").value,
       vocabulary: $("#sVocab").value,
+      keep_clips: $("#sClips").checked,
     };
   }
   $("#sTest").onclick = () => api.settings_test(settingsForm());

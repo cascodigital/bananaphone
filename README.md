@@ -133,6 +133,7 @@ and logs in `~/.local/state/bananafone/bananaphone.log`.
 | Polish same-language dictation (Settings) | No | on | Off restores pre-3.0 behaviour (raw transcript pasted as-is) |
 | Auto-generate after each dictation (Settings) | No | off | Generate Jira notes without clicking **Generate** |
 | Vocabulary (Settings) | No | empty | Comma-separated names and jargon sent to the cloud speech engine with every recording (max 1500 characters) |
+| Keep my last 30 recordings (Settings) | No | off | Saves each recording (WAV + JSON with what the engine heard) in `~/.local/state/bananafone/clips`, to check transcription errors against the real audio. Never leaves the machine |
 | Jira trigger phrases (Settings) | No | `banana jira, gera o jira, gerar o jira, generate jira, make it a ticket` | Spoken phrases that promote a dictation into Jira Mode (the Portuguese defaults mean "generate the Jira") |
 | `OPENAI_API_KEY` | For OpenAI | — | OpenAI key (alternative to entering it in Settings) |
 | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | For Gemini | — | Gemini key (alternative to entering it in Settings) |
@@ -149,7 +150,7 @@ and logs in `~/.local/state/bananafone/bananaphone.log`.
 | `BANANAFONE_MAX_RECORDING_SECONDS` | No | `600` | Maximum length of one recording |
 | `BANANAFONE_MIC_STALL_SECONDS` | No | `3` | Stop if the input device stops delivering audio |
 | `BANANAPHONE_FORCE_PYNPUT` | No | unset | Force the `pynput` global hotkey listener on Wayland |
-| `BANANAPHONE_KEEP_CLIPS` | No | `0` (off) | Keep the last N recordings (WAV + JSON with what each engine returned) in `~/.local/state/bananafone/clips` to check transcription errors against the real audio. Clips never leave the machine |
+| `BANANAPHONE_KEEP_CLIPS` | No | unset | Overrides the Settings checkbox: `0` forces the clip log off, `N` forces it on and keeps N recordings |
 | `BANANAPHONE_DEVTOOLS` | No | unset | `1` opens the web view's developer tools |
 | `BANANAPHONE_GITHUB_REPO` | No | `cascodigital/bananaphone` | Repository checked for updates |
 
@@ -209,7 +210,7 @@ The explanation is written in the speaker's first language (here: "*Pulso* in Po
 *wrist* in English."). `[4x]` is how often that category appeared in the last 30 corrections. The
 coach result arrives after the text is already copied.
 
-Release notes: [4.0.1](RELEASE_NOTES_4.0.1.md), [4.0.0](RELEASE_NOTES_4.0.0.md), [3.0.0](RELEASE_NOTES_3.0.0.md);
+Release notes: [4.1.0](RELEASE_NOTES_4.1.0.md), [4.0.1](RELEASE_NOTES_4.0.1.md), [4.0.0](RELEASE_NOTES_4.0.0.md), [3.0.0](RELEASE_NOTES_3.0.0.md);
 fixes in 3.0.1 to 3.0.4, open issues and plans are tracked in [FUTURE_RELEASES.md](FUTURE_RELEASES.md);
 per-version downloads are on the [Releases page](https://github.com/cascodigital/bananaphone/releases).
 

@@ -228,6 +228,8 @@
         <h3>Vocabulary <em>names and jargon the speech engine should expect</em></h3>
         <label class="field"><small>Comma separated</small><textarea id="sVocab" rows="3" spellcheck="false" placeholder="Claude Code, Jira, Intune, Exchange Online, SharePoint, ..."></textarea></label>
         <p class="hint">Sent with every recording to the cloud speech engine. Fixes the words it keeps mishearing: product names, people, sites.</p>
+        <label class="check"><input type="checkbox" id="sClips"><span>Keep my last 30 recordings <em>for troubleshooting transcription</em></span></label>
+        <p class="hint" id="sClipsHint">Saves the audio and what the engine heard, on this computer only. Off by default.</p>
       </section>
 
       <section class="grp">

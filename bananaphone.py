@@ -33,7 +33,7 @@ except Exception:
     pynput_keyboard = None
 
 APP_NAME = "BananaPhone"
-APP_VERSION = "4.0.1"
+APP_VERSION = "4.1.0"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 # --- Self-update (GitHub Releases) -----------------------------------------
@@ -121,12 +121,14 @@ CONFIG_DIR = os.path.expanduser("~/.config/bananafone")
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings_v2.json")
 JIRA_HISTORY_FILE = os.path.join(CONFIG_DIR, "jira_history.json")
 COMMAND_FILE = os.path.join(CONFIG_DIR, "command.json")
-# Optional clip log (WAV + raw transcript), local only. Off by default: it keeps
-# the user's voice on disk. Set BANANAPHONE_KEEP_CLIPS=N to keep the last N when
-# chasing transcription errors, so a mis-heard dictation can be replayed against
-# another engine.
+# Optional clip log (WAV + raw transcript), local only, for chasing transcription
+# errors: a mis-heard dictation can be replayed against another engine. Off by
+# default (it keeps the user's voice on disk); turned on in Settings, which keeps
+# the last CLIPS_KEEP. BANANAPHONE_KEEP_CLIPS=N overrides both: 0 forces it off,
+# N > 0 forces it on and keeps N.
 CLIPS_DIR = os.path.join(LOG_DIR, "clips")
-CLIPS_KEEP = int(os.environ.get("BANANAPHONE_KEEP_CLIPS", "0"))
+CLIPS_KEEP = 30
+CLIPS_ENV = os.environ.get("BANANAPHONE_KEEP_CLIPS", "").strip()
 # Coach profile: the running tally of which mistakes he actually repeats. This is
 # the point of the feature — a single tip is noise, the same tip for the 12th time
 # is a curriculum.
@@ -882,6 +884,7 @@ class DictationApp:
         self.style_rerender_busy = False
         self.silence_timeout_setting = self.settings.get("silence_timeout", DEFAULT_SILENCE_TIMEOUT)
         self.speech_vocabulary = self.settings.get("speech_vocabulary", "")
+        self.keep_clips = bool(self.settings.get("keep_clips", False))
         self.configured_api_key = self.settings.get("api_key", "")
         self.configured_gemini_key = self.settings.get("gemini_api_key", "")
         self.text_provider = self.settings.get("text_provider", "openai")
@@ -1931,6 +1934,7 @@ class DictationApp:
             "active_jira_profile": active_jira_profile,
             "update_dismissed_tag": str(settings.get("update_dismissed_tag", "")).strip(),
             "speech_vocabulary": str(settings.get("speech_vocabulary", "") or "").strip(),
+            "keep_clips": bool(settings.get("keep_clips", False)),
         }
 
     def write_settings(self):
@@ -1965,6 +1969,7 @@ class DictationApp:
             "active_jira_profile": self.active_jira_profile_id,
             "update_dismissed_tag": self.update_dismissed_tag,
             "speech_vocabulary": self.speech_vocabulary,
+            "keep_clips": self.keep_clips,
         }
         with open(SETTINGS_FILE, "w", encoding="utf-8") as handle:
             json.dump(settings, handle, indent=2)
@@ -2081,6 +2086,8 @@ class DictationApp:
             "trigger": self.dictate_jira_trigger_enabled,
             "trigger_phrases": self.dictate_jira_trigger_phrases,
             "vocabulary": self.speech_vocabulary,
+            "keep_clips": self.keep_clips,
+            "clips_dir": CLIPS_DIR,
             "busy": bool(self.is_recording or self.model_loading or self.refreshing_models),
         }
 
@@ -2104,6 +2111,7 @@ class DictationApp:
             str(data.get("trigger_phrases", "") or "").strip() or DEFAULT_DICTATE_JIRA_TRIGGERS
         )
         self.speech_vocabulary = " ".join(str(data.get("vocabulary", "") or "").split())[:1500]
+        self.keep_clips = bool(data.get("keep_clips", False))
         self.configured_api_key = str(data.get("openai_key", "") or "").strip()
         self.configured_gemini_key = str(data.get("gemini_key", "") or "").strip()
         provider = data.get("provider")
@@ -2896,8 +2904,17 @@ class DictationApp:
             self.log_exception("process_audio failed")
             self.after(0, self.after_transcription_error, f"Error: {str(exc)[:140]}")
 
+    def clips_to_keep(self):
+        if CLIPS_ENV:
+            try:
+                return max(0, int(CLIPS_ENV))
+            except ValueError:
+                pass
+        return CLIPS_KEEP if self.keep_clips else 0
+
     def save_clip(self, pcm_audio, raw_text, output_text, stt_seconds):
-        if CLIPS_KEEP <= 0:
+        keep = self.clips_to_keep()
+        if keep <= 0:
             return
         try:
             os.makedirs(CLIPS_DIR, exist_ok=True)
@@ -2921,7 +2938,7 @@ class DictationApp:
                     "output": output_text,
                 }, handle, ensure_ascii=False, indent=2)
             clips = sorted(f for f in os.listdir(CLIPS_DIR) if f.endswith(".wav"))
-            for old in clips[:-CLIPS_KEEP]:
+            for old in clips[:-keep]:
                 for ext in (".wav", ".json"):
                     try:
                         os.remove(os.path.join(CLIPS_DIR, old[:-4] + ext))
