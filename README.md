@@ -1,6 +1,10 @@
-# bananaphone
+# 🍌 BananaPhone
 
-A desktop dictation tool for support engineers that turns speech in Portuguese, Spanish or English into clean text, Jira ticket notes and language-learning feedback, using cloud or fully local AI.
+**Primate talks. I make sense. Now I teach.**
+
+You dictate case notes in the language your brain actually uses — Portuguese, Spanish or English.
+BananaPhone returns clean text for the language your ticket needs, puts it on the clipboard, and
+politely points out the mistakes you keep making. Evolution, but for paperwork.
 
 ![License](https://img.shields.io/badge/license-MIT-blue) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![Status](https://img.shields.io/badge/status-active-green)
 
