@@ -214,7 +214,7 @@ The explanation is written in the speaker's first language (here: "*Pulso* in Po
 *wrist* in English."). `[4x]` is how often that category appeared in the last 30 corrections. The
 coach result arrives after the text is already copied.
 
-Release notes: [4.1.0](RELEASE_NOTES_4.1.0.md), [4.0.1](RELEASE_NOTES_4.0.1.md), [4.0.0](RELEASE_NOTES_4.0.0.md), [3.0.0](RELEASE_NOTES_3.0.0.md);
+Release notes: [4.1.1](RELEASE_NOTES_4.1.1.md), [4.1.0](RELEASE_NOTES_4.1.0.md), [4.0.1](RELEASE_NOTES_4.0.1.md), [4.0.0](RELEASE_NOTES_4.0.0.md), [3.0.0](RELEASE_NOTES_3.0.0.md);
 fixes in 3.0.1 to 3.0.4, open issues and plans are tracked in [FUTURE_RELEASES.md](FUTURE_RELEASES.md);
 per-version downloads are on the [Releases page](https://github.com/cascodigital/bananaphone/releases).
 

@@ -33,7 +33,7 @@ except Exception:
     pynput_keyboard = None
 
 APP_NAME = "BananaPhone"
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.1.1"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 # --- Self-update (GitHub Releases) -----------------------------------------
@@ -4246,7 +4246,10 @@ def main():
         threading.Timer(0.6, lambda: setattr(window, "on_top", False)).start()
 
     window.events.loaded += on_loaded
-    icon = os.path.join(ASSET_DIR, "bananaphone-256.png")
+    # WinForms (Windows backend) builds System.Drawing.Icon from this path and
+    # throws an unhandled .NET ArgumentException on a PNG, killing the process
+    # with 0xE0434352 before any window appears. Windows needs the .ico.
+    icon = os.path.join(ASSET_DIR, "bananaphone.ico" if sys.platform == "win32" else "bananaphone-256.png")
     webview.start(
         icon=icon if os.path.isfile(icon) else None,
         debug=bool(os.environ.get("BANANAPHONE_DEVTOOLS")),
